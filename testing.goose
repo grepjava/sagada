@@ -39,6 +39,8 @@ fn oneshot_req<H, M>(router: Router, req: Request) -> Response {
         cancel: baguio::CancellationToken { handle: 0 },
         h2_conn: 0,
         h2_stream_id: 0,
+        h3_conn: 0,
+        h3_stream_id: -1,
     };
     return dispatch_sync(ctx, H, M);
 }

@@ -510,3 +510,12 @@ void sagada_tls_rx_consume(uint64_t conn_h, int64_t n) {
     c->plain_rx.len = rem;
     c->plain_rx.data[rem] = 0;
 }
+
+void *sg_tls_ctx_new_ssl(uint64_t ctx_h) {
+    if (!ctx_h) return NULL;
+    sg_tls_ctx_t *tc = (sg_tls_ctx_t *)(uintptr_t)ctx_h;
+    sg_rwlock_rdlock(&tc->lock);
+    SSL *ssl = tc->ctx ? SSL_new(tc->ctx) : NULL;
+    sg_rwlock_rdunlock(&tc->lock);
+    return (void *)ssl;
+}

@@ -10,6 +10,11 @@ import .state;
 import .response;
 import .router;
 import .middleware;
+import .tls;
+import .http2;
+import .quic;
+import .http3;
+import .webtransport;
 
 // ============================================================================
 // Server Configuration & Handle
@@ -203,6 +208,8 @@ fn conn_make_context(c: ConnState) -> Context {
         cancel: c.cancel,
         h2_conn: 0,
         h2_stream_id: 0,
+        h3_conn: 0,
+        h3_stream_id: -1,
     };
 }
 
@@ -1241,6 +1248,8 @@ fn h2c_dispatch_ready<H, M>(c: H2cConnState&) {
             cancel: c.cancel,
             h2_conn: c.h2.handle,
             h2_stream_id: sid,
+            h3_conn: 0,
+            h3_stream_id: -1,
         };
         let res = dispatch_sync(ctx, H, M);
         let status_code = sagada_resp_status(res.handle);
@@ -1572,6 +1581,8 @@ fn tls_h2_dispatch_ready<H, M>(c: TlsConnState&) {
             cancel: c.cancel,
             h2_conn: c.h2.handle,
             h2_stream_id: sid,
+            h3_conn: 0,
+            h3_stream_id: -1,
         };
         let res = dispatch_sync(ctx, H, M);
         let status_code = sagada_resp_status(res.handle);
@@ -1691,6 +1702,8 @@ fn tls_h1_process<H, M>(c: TlsConnState&) {
             cancel: c.cancel,
             h2_conn: 0,
             h2_stream_id: 0,
+            h3_conn: 0,
+            h3_stream_id: -1,
         };
         let res = dispatch_sync(ctx, H, M);
         let status_code = sagada_resp_status(res.handle);
@@ -1919,6 +1932,209 @@ fn start_tls_server<W>(router: Router, tls_cfg: TlsConfig, addr: const u8[:], po
 fn serve_tls_with_shutdown<W>(router: Router, tls_cfg: TlsConfig, addr: const u8[:], port: i64,
                               cfg: ServerConfig, shutdown_tok: baguio::CancellationToken) {
     let srv, tids = start_tls_server(router, tls_cfg, addr, port, cfg, shutdown_tok, W);
+    baguio::wait_cancelled_blocking(srv.cancel);
+    stop_server(srv, tids[..]);
+}
+
+
+// ============================================================================
+// HTTP/3 (RFC 9114 + QUIC v1) & WebTransport Server on baguio::UdpSocket
+// ============================================================================
+
+struct H3ServeState {
+    crt: baguio::CoroRuntime,
+    udp: baguio::UdpSocket,
+    h3_srv: H3Server,
+    router: Router,
+    cfg: ServerConfig,
+    tls_cfg: TlsConfig,
+    cancel: baguio::CancellationToken,
+    tracker: baguio::TaskTracker,
+    metrics: ServerMetrics,
+}
+
+enum H3Task {
+    Serve { s: H3ServeState },
+}
+
+fn h3_drain_tx_udp(s: H3ServeState) {
+    loop {
+        let pkt, addr, port, n = h3_server_pop_tx(s.h3_srv);
+        if n <= 0 { break; }
+        if addr.len > 0 && port > 0 {
+            let _ = baguio::try_send_to(s.udp, pkt[..], addr[..], port);
+        }
+    }
+}
+
+fn step_h3_task<H, M, Wt>(frame: H3Task&, ev: baguio::Event) -> baguio::PollStep {
+    match frame {
+        Serve a => {
+            var s = a.s;
+            if ev == baguio::Event.Cancelled || baguio::is_cancelled(s.cancel) {
+                h3_drain_tx_udp(s);
+                h3_server_destroy(s.h3_srv);
+                baguio::close(s.udp);
+                baguio::tracker_exit(s.tracker);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+
+            // Check QUIC RFC 9002 PTO timers (O(in-flight) monotonic-clock check)
+            h3_server_on_timeout(s.h3_srv);
+
+            // 1. Drain all inbound UDP datagrams from baguio::UdpSocket
+            loop {
+                var dgram: u8[>..] = [];
+                var peer_addr: u8[>..] = [];
+                let n, peer_port = baguio::try_recv_from(s.udp, dgram, 65535, peer_addr);
+                if n > 0 {
+                    let _ = h3_server_feed_udp(s.h3_srv, dgram[..], peer_addr[..], peer_port);
+                    continue;
+                }
+                break;
+            }
+
+            // 2. Dispatch all completed HTTP/3 requests through Router + Tower middleware
+            loop {
+                let req, h3, sid = h3_server_pop_request(s.h3_srv);
+                if req.handle == 0 { break; }
+                let bytes_in = sagada_req_body_len(req.handle);
+                let ctx = Context {
+                    req: req,
+                    router: s.router,
+                    state: router_state(s.router),
+                    metrics: s.metrics,
+                    handler_id: 0,
+                    route_id: 0,
+                    crt: s.crt,
+                    stream: baguio::IoReg { drv: 0, id: 0 },
+                    reader: baguio::BufReader { io: baguio::IoReg { drv: 0, id: 0 }, handle: 0 },
+                    writer: baguio::BufWriter { io: baguio::IoReg { drv: 0, id: 0 }, handle: 0 },
+                    cancel: s.cancel,
+                    h2_conn: 0,
+                    h2_stream_id: 0,
+                    h3_conn: h3.handle,
+                    h3_stream_id: sid,
+                };
+                let res = dispatch_sync(ctx, H, M);
+                let status_code = sagada_resp_status(res.handle);
+                let bytes_out = sagada_resp_body_len(res.handle);
+                let is_head = sagada_req_method(req.handle) == METHOD_HEAD;
+                h3_send_response(h3, sid, res, is_head);
+                if s.metrics.handle != 0 {
+                    sagada_metrics_on_request(s.metrics.handle, status_code, bytes_in, bytes_out);
+                }
+                response_destroy(res);
+                request_destroy(req);
+            }
+
+            // 3. Poll WebTransport session callback on every active HTTP/3 connection
+            let cc = h3_server_conn_count(s.h3_srv);
+            let st = router_state(s.router);
+            var ci: i64 = 0;
+            while ci < cc {
+                let h3 = h3_server_h3_at(s.h3_srv, ci);
+                if h3.handle != 0 {
+                    h3_conn_poll(h3);
+                    Wt(h3, st);
+                }
+                ci += 1;
+            }
+
+            // 4. Flush all outbound QUIC packets over baguio::UdpSocket
+            h3_drain_tx_udp(s);
+
+            // 5. Park on baguio::Select (UDP readable | cancel | 20ms QUIC PTO tick)
+            var spec = baguio::select_new();
+            baguio::on_readable(spec, baguio::as_io(s.udp));
+            baguio::on_cancel(spec, s.cancel);
+            baguio::on_timeout_ms(spec, 20);
+            frame = H3Task.Serve { s: s };
+            return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+        },
+    }
+}
+
+fn run_h3_worker<H>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: H3Task&, ev: baguio::Event) -> baguio::PollStep {
+        return step_h3_task(frame, ev, H, no_middleware, no_wt_handler);
+    }
+    baguio::coro_worker_loop<H3Task>(rt, wid, step);
+}
+
+fn run_h3_worker_with_mw<H, M>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: H3Task&, ev: baguio::Event) -> baguio::PollStep {
+        return step_h3_task(frame, ev, H, M, no_wt_handler);
+    }
+    baguio::coro_worker_loop<H3Task>(rt, wid, step);
+}
+
+fn run_h3_wt_worker<H, Wt>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: H3Task&, ev: baguio::Event) -> baguio::PollStep {
+        return step_h3_task(frame, ev, H, no_middleware, Wt);
+    }
+    baguio::coro_worker_loop<H3Task>(rt, wid, step);
+}
+
+fn run_h3_wt_worker_with_mw<H, M, Wt>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: H3Task&, ev: baguio::Event) -> baguio::PollStep {
+        return step_h3_task(frame, ev, H, M, Wt);
+    }
+    baguio::coro_worker_loop<H3Task>(rt, wid, step);
+}
+
+fn start_h3_server<W>(router: Router, tls_cfg: TlsConfig, addr: const u8[:], port: i64,
+                      cfg: ServerConfig, shutdown_tok: baguio::CancellationToken) -> ServerHandle, i64[>..] {
+    let workers = if cfg.workers > 0 { cfg.workers } else { 1 };
+    let crt = baguio::coro_runtime_new(workers);
+    let tids = baguio::coro_start_workers(crt, W);
+
+    let udp = baguio::udp_bind(crt, addr, port);
+    assert(baguio::is_valid(udp));
+    let bound_port = baguio::local_port(udp);
+
+    let owns_cancel = shutdown_tok.handle == 0;
+    let cancel = if owns_cancel { baguio::cancel_token_new() } else { shutdown_tok };
+    let tracker = baguio::task_tracker_new();
+    let metrics = metrics_new();
+    let h3_srv = h3_server_new(tls_cfg);
+    assert(h3_srv.handle != 0);
+
+    baguio::tracker_enter(tracker);
+    baguio::coro_spawn<H3Task>(crt, H3Task.Serve {
+        s: H3ServeState {
+            crt: crt,
+            udp: udp,
+            h3_srv: h3_srv,
+            router: router,
+            cfg: cfg,
+            tls_cfg: tls_cfg,
+            cancel: cancel,
+            tracker: tracker,
+            metrics: metrics,
+        },
+    });
+
+    let handle = ServerHandle {
+        crt: crt,
+        port: bound_port,
+        cancel: cancel,
+        owns_cancel: owns_cancel,
+        tracker: tracker,
+        metrics: metrics,
+        router: router,
+    };
+    return handle, tids;
+}
+
+fn start_h3_server<W>(router: Router, tls_cfg: TlsConfig, addr: const u8[:], port: i64,
+                      cfg: ServerConfig) -> ServerHandle, i64[>..] {
+    return start_h3_server(router, tls_cfg, addr, port, cfg, baguio::CancellationToken { handle: 0 }, W);
+}
+
+fn serve_h3_with_shutdown<W>(router: Router, tls_cfg: TlsConfig, addr: const u8[:], port: i64,
+                             cfg: ServerConfig, shutdown_tok: baguio::CancellationToken) {
+    let srv, tids = start_h3_server(router, tls_cfg, addr, port, cfg, shutdown_tok, W);
     baguio::wait_cancelled_blocking(srv.cancel);
     stop_server(srv, tids[..]);
 }

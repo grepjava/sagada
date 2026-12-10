@@ -27,6 +27,8 @@ C_SRCS=(
     src/sagada_rufh.c
     src/sagada_tls.c
     src/sagada_h2.c
+    src/sagada_quic.c
+    src/sagada_h3.c
     test/c_audit.c
 )
 

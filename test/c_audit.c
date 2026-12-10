@@ -692,6 +692,281 @@ static void test_tls_engine(void) {
     ab_free(&info);
 }
 
+
+static void h3_pump_pair(uint64_t cli_q, uint64_t cli_h3, uint64_t h3_srv,
+                         const char *cli_addr, int64_t cli_port, int64_t *last_srv_tx_port) {
+    struct audit_buf pkt = {0};
+    struct audit_buf paddr = {0};
+    for (int r = 0; r < 16; r++) {
+        int moved = 0;
+        for (;;) {
+            ab_reset(&pkt);
+            if (sagada_quic_conn_pop_tx(cli_q, &pkt) <= 0) break;
+            sagada_h3_server_feed_udp(h3_srv, (sagada_bytes_t){ pkt.data, pkt.len },
+                                      sb(cli_addr), cli_port);
+            moved = 1;
+        }
+        for (;;) {
+            ab_reset(&pkt);
+            ab_reset(&paddr);
+            int64_t pport = 0;
+            if (sagada_h3_server_pop_tx(h3_srv, &pkt, &paddr, &pport) <= 0) break;
+            if (last_srv_tx_port) *last_srv_tx_port = pport;
+            sagada_quic_conn_feed_udp(cli_q, (sagada_bytes_t){ pkt.data, pkt.len });
+            moved = 1;
+        }
+        if (cli_h3) sagada_h3_conn_poll(cli_h3);
+        int64_t cc = sagada_h3_server_conn_count(h3_srv);
+        for (int64_t i = 0; i < cc; i++) {
+            uint64_t sh3 = sagada_h3_server_h3_at(h3_srv, i);
+            if (sh3) sagada_h3_conn_poll(sh3);
+        }
+        if (!moved) break;
+    }
+    ab_free(&pkt);
+    ab_free(&paddr);
+}
+
+static void test_quic_h3_wt_engine(void) {
+    struct audit_buf out = {0}, out2 = {0}, out3 = {0};
+
+    /* 1. RFC 9001 Appendix A.1 Initial Key Vector */
+    assert(sagada_quic_test_initial_vector());
+
+    /* 2. RFC 9204 QPACK Static + Dynamic Table + Huffman round-trip */
+    uint64_t qenc = sagada_qpack_create(4096);
+    uint64_t qdec = sagada_qpack_create(4096);
+    assert(qenc != 0 && qdec != 0);
+    ab_reset(&out);
+    ab_reset(&out2);
+    sagada_qpack_encode_headers(
+        qenc,
+        sb(":method: POST\r\n:scheme: https\r\n:path: /uploads/99\r\n:authority: sagada.test\r\nx-custom-qpack: hello-dynamic-world\r\n"),
+        true, &out, &out2
+    );
+    assert(out.len > 0 && out2.len > 0);
+    sagada_qpack_feed_encoder_stream(qdec, (sagada_bytes_t){ out.data, out.len });
+    ab_reset(&out3);
+    assert(sagada_qpack_decode_to_text(qdec, (sagada_bytes_t){ out2.data, out2.len }, &out3));
+    assert(strstr((const char *)out3.data, ":method: POST\n") != NULL);
+    assert(strstr((const char *)out3.data, ":path: /uploads/99\n") != NULL);
+    assert(strstr((const char *)out3.data, "x-custom-qpack: hello-dynamic-world\n") != NULL);
+
+    /* Second encode reuses dynamic table entry! */
+    ab_reset(&out);
+    ab_reset(&out2);
+    sagada_qpack_encode_headers(qenc, sb("x-custom-qpack: hello-dynamic-world\r\n"), true, &out, &out2);
+    if (out.len > 0) sagada_qpack_feed_encoder_stream(qdec, (sagada_bytes_t){ out.data, out.len });
+    ab_reset(&out3);
+    assert(sagada_qpack_decode_to_text(qdec, (sagada_bytes_t){ out2.data, out2.len }, &out3));
+    assert(strstr((const char *)out3.data, "x-custom-qpack: hello-dynamic-world\n") != NULL);
+    sagada_qpack_destroy(qenc);
+    sagada_qpack_destroy(qdec);
+
+    /* 3. QUIC v1 TLS 1.3 Handshake (real CA verification, ALPN h3, RFC 9221 datagrams) */
+    struct audit_buf cert = {0}, key = {0};
+    assert(sagada_tls_generate_self_signed(sb("sagada.test"), &cert, &key));
+    uint64_t sctx = sagada_tls_ctx_create_server(
+        (sagada_bytes_t){ cert.data, cert.len },
+        (sagada_bytes_t){ key.data, key.len },
+        sb("h3"), true
+    );
+    uint64_t cctx = sagada_tls_ctx_create_client(
+        sb("h3"), (sagada_bytes_t){ cert.data, cert.len }, false
+    );
+    assert(sctx != 0 && cctx != 0);
+
+    uint64_t h3_srv = sagada_h3_server_create(sctx);
+    uint64_t cli_q  = sagada_quic_client_create(cctx, sb("sagada.test"));
+    assert(h3_srv != 0 && cli_q != 0);
+
+    int64_t tx_port = 0;
+    h3_pump_pair(cli_q, 0, h3_srv, "127.0.0.1", 50001, &tx_port);
+    assert(sagada_quic_conn_is_established(cli_q));
+    assert(sagada_h3_server_conn_count(h3_srv) == 1);
+    uint64_t srv_q = sagada_h3_server_quic_at(h3_srv, 0);
+    assert(sagada_quic_conn_is_established(srv_q));
+    assert(sagada_quic_conn_peer_max_datagram(cli_q) == 65535);
+    assert(sagada_quic_conn_peer_max_datagram(srv_q) == 65535);
+    ab_reset(&out);
+    sagada_quic_conn_alpn(cli_q, &out);
+    assert(strcmp((const char *)out.data, "h3") == 0);
+
+    uint64_t cli_h3 = sagada_h3_conn_create(cli_q, false);
+    assert(cli_h3 != 0);
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 50001, &tx_port);
+    uint64_t srv_h3 = sagada_h3_server_h3_at(h3_srv, 0);
+    assert(srv_h3 != 0);
+    assert(sagada_h3_conn_peer_settings_ready(cli_h3));
+    assert(sagada_h3_conn_peer_settings_ready(srv_h3));
+
+    /* 4. Multiplexed HTTP/3 GET + POST with 104 Interim + 201 Final */
+    int64_t s_get  = sagada_h3_client_send_request(cli_h3, sb("GET"), sb("/hello"), sb("sagada.test"), sb(""), sb(""));
+    int64_t s_post = sagada_h3_client_send_request(cli_h3, sb("POST"), sb("/uploads"), sb("sagada.test"),
+                                                   sb("Upload-Complete: ?0\r\n"), sb("chunk-one"));
+    assert(s_get >= 0 && s_post >= 0 && s_get != s_post);
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 50001, &tx_port);
+
+    for (int handled = 0; handled < 2; handled++) {
+        uint64_t rh3 = 0;
+        int64_t rsid = -1;
+        uint64_t req = sagada_h3_server_pop_request(h3_srv, &rh3, &rsid);
+        assert(req != 0 && rh3 == srv_h3);
+        ab_reset(&out);
+        sagada_req_path(req, &out);
+        if (strcmp((const char *)out.data, "/hello") == 0) {
+            uint64_t r = sagada_resp_create(200);
+            sagada_resp_set_body(r, sb("Hello HTTP/3!"));
+            sagada_h3_send_response(rh3, rsid, r, false);
+            sagada_resp_destroy(r);
+        } else {
+            assert(strcmp((const char *)out.data, "/uploads") == 0);
+            assert(sagada_req_body_len(req) == 9);
+            sagada_h3_send_interim(rh3, rsid, 104, sb("Location: /uploads/abc\r\n"));
+            uint64_t r = sagada_resp_create(201);
+            sagada_resp_set_header(r, sb("Location"), sb("/uploads/abc"));
+            sagada_h3_send_response(rh3, rsid, r, false);
+            sagada_resp_destroy(r);
+        }
+        sagada_req_destroy(req);
+    }
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 50001, &tx_port);
+
+    int64_t st = 0, ist = 0;
+    ab_reset(&out); ab_reset(&out2); ab_reset(&out3);
+    assert(sagada_h3_client_poll_response(cli_h3, s_get, &st, &ist, &out, &out2, &out3) == 1);
+    assert(st == 200 && ist == 0 && out3.len == 13 && memcmp(out3.data, "Hello HTTP/3!", 13) == 0);
+
+    st = 0; ist = 0;
+    ab_reset(&out); ab_reset(&out2); ab_reset(&out3);
+    assert(sagada_h3_client_poll_response(cli_h3, s_post, &st, &ist, &out, &out2, &out3) == 1);
+    assert(ist == 104 && st == 201);
+    assert(strstr((const char *)out.data, "location: /uploads/abc") != NULL);
+
+    /* 5. Simulated UDP Packet Drop + RFC 9002 PTO Retransmission Recovery */
+    sagada_quic_conn_drop_next_tx(cli_q, 1);
+    int64_t s_drop = sagada_h3_client_send_request(cli_h3, sb("GET"), sb("/after-drop"), sb("sagada.test"), sb(""), sb(""));
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 50001, &tx_port);
+    {
+        uint64_t rh3 = 0;
+        int64_t rsid = -1;
+        assert(sagada_h3_server_pop_request(h3_srv, &rh3, &rsid) == 0);
+    }
+    /* Wait past PTO and trigger loss recovery */
+    struct timespec ts = { 0, 220000000L };
+    nanosleep(&ts, NULL);
+    sagada_quic_conn_on_timeout(cli_q);
+    assert(sagada_quic_conn_retx_count(cli_q) >= 1);
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 50001, &tx_port);
+    {
+        uint64_t rh3 = 0;
+        int64_t rsid = -1;
+        uint64_t req = sagada_h3_server_pop_request(h3_srv, &rh3, &rsid);
+        assert(req != 0);
+        sagada_req_destroy(req);
+        uint64_t r = sagada_resp_create(200);
+        sagada_resp_set_body(r, sb("recovered!"));
+        sagada_h3_send_response(rh3, rsid, r, false);
+        sagada_resp_destroy(r);
+    }
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 50001, &tx_port);
+    ab_reset(&out); ab_reset(&out2); ab_reset(&out3);
+    assert(sagada_h3_client_poll_response(cli_h3, s_drop, &st, &ist, &out, &out2, &out3) == 1);
+    assert(st == 200 && out3.len == 10 && memcmp(out3.data, "recovered!", 10) == 0);
+
+    /* 6. QUIC Connection Migration to new peer port 59999 */
+    int64_t s_mig = sagada_h3_client_send_request(cli_h3, sb("GET"), sb("/migrated"), sb("sagada.test"), sb(""), sb(""));
+    tx_port = 0;
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    assert(sagada_quic_conn_migration_count(srv_q) >= 1);
+    {
+        uint64_t rh3 = 0;
+        int64_t rsid = -1;
+        uint64_t req = sagada_h3_server_pop_request(h3_srv, &rh3, &rsid);
+        assert(req != 0);
+        sagada_req_destroy(req);
+        uint64_t r = sagada_resp_create(200);
+        sagada_resp_set_body(r, sb("migrated!"));
+        sagada_h3_send_response(rh3, rsid, r, false);
+        sagada_resp_destroy(r);
+    }
+    tx_port = 0;
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    assert(tx_port == 59999);
+    ab_reset(&out); ab_reset(&out2); ab_reset(&out3);
+    assert(sagada_h3_client_poll_response(cli_h3, s_mig, &st, &ist, &out, &out2, &out3) == 1);
+    assert(st == 200 && out3.len == 9 && memcmp(out3.data, "migrated!", 9) == 0);
+
+    /* 7. WebTransport over HTTP/3: Extended CONNECT, Bi, Uni, RFC 9297 Datagrams, Drain & Close Capsules */
+    int64_t wt_sid = sagada_wt_client_connect(cli_h3, sb("/wt/echo"), sb("sagada.test"));
+    assert(wt_sid >= 0);
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+
+    ab_reset(&out);
+    int64_t pop_wt = sagada_wt_pop_session(srv_h3, &out);
+    assert(pop_wt == wt_sid && strcmp((const char *)out.data, "/wt/echo") == 0);
+    sagada_wt_accept(srv_h3, pop_wt);
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    assert(sagada_wt_is_established(cli_h3, wt_sid));
+
+    /* WebTransport Bidirectional Stream */
+    int64_t cbi = sagada_wt_open_bi(cli_h3, wt_sid);
+    assert(cbi >= 0);
+    sagada_quic_stream_write(cli_q, cbi, sb("wt-bi-ping"), true);
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    int64_t sbi = sagada_wt_pop_bi(srv_h3, wt_sid);
+    assert(sbi == cbi);
+    bool fin = false;
+    ab_reset(&out);
+    assert(sagada_quic_stream_read(srv_q, sbi, 1024, &out, &fin) == 10 && fin);
+    assert(memcmp(out.data, "wt-bi-ping", 10) == 0);
+    sagada_quic_stream_write(srv_q, sbi, sb("wt-bi-pong"), true);
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    ab_reset(&out);
+    assert(sagada_quic_stream_read(cli_q, cbi, 1024, &out, &fin) == 10 && fin);
+    assert(memcmp(out.data, "wt-bi-pong", 10) == 0);
+
+    /* WebTransport Unidirectional Stream (server -> client) */
+    int64_t suni = sagada_wt_open_uni(srv_h3, wt_sid);
+    assert(suni >= 0);
+    sagada_quic_stream_write(srv_q, suni, sb("wt-uni-push"), true);
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    int64_t cuni = sagada_wt_pop_uni(cli_h3, wt_sid);
+    assert(cuni == suni);
+    ab_reset(&out);
+    assert(sagada_quic_stream_read(cli_q, cuni, 1024, &out, &fin) == 11 && fin);
+    assert(memcmp(out.data, "wt-uni-push", 11) == 0);
+
+    /* WebTransport RFC 9297 Datagram */
+    assert(sagada_wt_send_datagram(cli_h3, wt_sid, sb("dg-hello")));
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    ab_reset(&out);
+    assert(sagada_wt_pop_datagram(srv_h3, wt_sid, &out) == 8 && memcmp(out.data, "dg-hello", 8) == 0);
+    assert(sagada_wt_send_datagram(srv_h3, wt_sid, sb("dg-echo")));
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    ab_reset(&out);
+    assert(sagada_wt_pop_datagram(cli_h3, wt_sid, &out) == 7 && memcmp(out.data, "dg-echo", 7) == 0);
+
+    /* WebTransport Capsules: DRAIN + CLOSE */
+    sagada_wt_send_drain(srv_h3, wt_sid);
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    assert(sagada_wt_is_draining(cli_h3, wt_sid));
+
+    sagada_wt_send_close(srv_h3, wt_sid, 42, sb("bye-wt"));
+    h3_pump_pair(cli_q, cli_h3, h3_srv, "127.0.0.1", 59999, &tx_port);
+    int64_t cerr = 0;
+    ab_reset(&out);
+    assert(sagada_wt_is_closed(cli_h3, wt_sid, &cerr, &out) && cerr == 42 && strcmp((const char *)out.data, "bye-wt") == 0);
+
+    sagada_h3_conn_destroy(cli_h3);
+    sagada_quic_conn_destroy(cli_q);
+    sagada_h3_server_destroy(h3_srv);
+    sagada_tls_ctx_destroy(cctx);
+    sagada_tls_ctx_destroy(sctx);
+    ab_free(&cert); ab_free(&key);
+    ab_free(&out); ab_free(&out2); ab_free(&out3);
+}
+
 int main(void) {
     test_http_engine();
     test_ws_engine();
@@ -700,6 +975,7 @@ int main(void) {
     test_rufh_engine();
     test_hpack_and_h2_engine();
     test_tls_engine();
+    test_quic_h3_wt_engine();
     printf("c_audit: ALL C11 ENGINE & CONCURRENCY CHECKS PASSED!\n");
     return 0;
 }

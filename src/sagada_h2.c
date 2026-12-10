@@ -1426,3 +1426,13 @@ int64_t sagada_h2_client_parse_frame(sagada_bytes_t buf, int64_t offset,
     if (plen > 0) sg_rref_append(payload_out, fh + 9, (int64_t)plen);
     return 9 + (int64_t)plen;
 }
+
+int64_t sg_hp_huff_encoded_len(const uint8_t *src, int64_t len) {
+    return sg_hpack_huff_encoded_len(src, len);
+}
+void sg_hp_huff_encode(const uint8_t *src, int64_t len, sg_buf_t *out) {
+    sg_hpack_huff_encode(src, len, out);
+}
+bool sg_hp_huff_decode(const uint8_t *src, int64_t len, sg_buf_t *out) {
+    return sg_hpack_huff_decode(src, len, out);
+}

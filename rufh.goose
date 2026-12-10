@@ -12,6 +12,8 @@ import baguio;
 import .http;
 import .extract;
 import .response;
+import .http2;
+import .http3;
 
 extern fn sagada_rufh_store_create(base_dir: const u8[:], max_size: i64, ttl_secs: i64) -> u64;
 extern fn sagada_rufh_store_set_ttl_ms(store_h: u64, ttl_ms: i64);
@@ -84,6 +86,21 @@ fn rufh_count(store: RufhStore) -> i64 {
 fn rufh_queue_104(ctx: Context, location: const u8[:], store: RufhStore) {
     var lim: u8[>..] = [];
     sagada_rufh_format_limit(store.handle, lim);
+    if ctx.h3_conn != 0 && ctx.h3_stream_id >= 0 {
+        var hdrs: u8[>..] = [];
+        hdrs.append("Location: ");
+        hdrs.append(location);
+        hdrs.append("\r\n");
+        if lim.len > 0 {
+            hdrs.append("Upload-Limit: ");
+            hdrs.append(lim[..]);
+            hdrs.append("\r\n");
+        }
+        sagada_h3_send_interim(
+            ctx.h3_conn, ctx.h3_stream_id, STATUS_UPLOAD_RESUMPTION_SUPPORTED, hdrs[..]
+        );
+        return;
+    }
     if ctx.h2_conn != 0 && ctx.h2_stream_id > 0 {
         var hdrs: u8[>..] = [];
         hdrs.append("Location: ");

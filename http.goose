@@ -113,6 +113,9 @@ struct Context {
     // HTTP/2 stream metadata (populated on h2 / h2c connections for 1xx interim frames like RUFH 104).
     h2_conn: u64 = 0,
     h2_stream_id: i64 = 0,
+    // HTTP/3 stream metadata (populated on QUIC/h3 connections for 1xx interim frames like RUFH 104).
+    h3_conn: u64 = 0,
+    h3_stream_id: i64 = -1,
 }
 
 // ============================================================================

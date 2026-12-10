@@ -502,6 +502,109 @@ int64_t  sagada_h2_client_parse_frame(sagada_bytes_t buf, int64_t offset,
                                       int64_t *type_out, int64_t *flags_out,
                                       int64_t *stream_id_out, gs_rref payload_out);
 
+/* ==========================================================================
+ * QUIC v1 Transport Engine (RFC 9000 / 9001 / 9002 / 9221) (src/sagada_quic.c)
+ * ========================================================================== */
+
+bool     sagada_quic_test_initial_vector(void);
+
+uint64_t sagada_quic_endpoint_create(uint64_t tls_ctx_h);
+void     sagada_quic_endpoint_destroy(uint64_t ep_h);
+uint64_t sagada_quic_endpoint_feed_udp(uint64_t ep_h, sagada_bytes_t dgram,
+                                       sagada_bytes_t peer_addr, int64_t peer_port);
+int64_t  sagada_quic_endpoint_pop_tx(uint64_t ep_h, gs_rref pkt_out,
+                                     gs_rref peer_addr_out, int64_t *peer_port_out);
+void     sagada_quic_endpoint_on_timeout(uint64_t ep_h);
+int64_t  sagada_quic_endpoint_conn_count(uint64_t ep_h);
+uint64_t sagada_quic_endpoint_conn_at(uint64_t ep_h, int64_t idx);
+
+uint64_t sagada_quic_client_create(uint64_t tls_ctx_h, sagada_bytes_t sni);
+void     sagada_quic_conn_destroy(uint64_t conn_h);
+bool     sagada_quic_conn_feed_udp(uint64_t conn_h, sagada_bytes_t dgram);
+int64_t  sagada_quic_conn_pop_tx(uint64_t conn_h, gs_rref pkt_out);
+void     sagada_quic_conn_on_timeout(uint64_t conn_h);
+bool     sagada_quic_conn_is_established(uint64_t conn_h);
+bool     sagada_quic_conn_is_closed(uint64_t conn_h);
+void     sagada_quic_conn_alpn(uint64_t conn_h, gs_rref out);
+int64_t  sagada_quic_conn_peer_max_datagram(uint64_t conn_h);
+int64_t  sagada_quic_conn_retx_count(uint64_t conn_h);
+int64_t  sagada_quic_conn_migration_count(uint64_t conn_h);
+void     sagada_quic_conn_drop_next_tx(uint64_t conn_h, int64_t count);
+void     sagada_quic_conn_close(uint64_t conn_h, int64_t app_err, sagada_bytes_t reason);
+
+int64_t  sagada_quic_stream_open(uint64_t conn_h, bool bidirectional);
+int64_t  sagada_quic_stream_write(uint64_t conn_h, int64_t stream_id,
+                                  sagada_bytes_t data, bool fin);
+int64_t  sagada_quic_stream_read(uint64_t conn_h, int64_t stream_id,
+                                 int64_t max_bytes, gs_rref out, bool *fin_out);
+void     sagada_quic_stream_reset(uint64_t conn_h, int64_t stream_id, int64_t app_err);
+int64_t  sagada_quic_stream_count(uint64_t conn_h);
+int64_t  sagada_quic_stream_id_at(uint64_t conn_h, int64_t idx);
+bool     sagada_quic_stream_has_data(uint64_t conn_h, int64_t stream_id);
+bool     sagada_quic_send_datagram(uint64_t conn_h, sagada_bytes_t data);
+int64_t  sagada_quic_pop_datagram(uint64_t conn_h, gs_rref out);
+
+/* ==========================================================================
+ * HTTP/3 (RFC 9114), QPACK (RFC 9204), RFC 9297 Datagrams & WebTransport
+ * (src/sagada_h3.c)
+ * ========================================================================== */
+
+uint64_t sagada_qpack_create(int64_t max_table_bytes);
+void     sagada_qpack_destroy(uint64_t qp_h);
+void     sagada_qpack_encode_headers(uint64_t qp_h, sagada_bytes_t headers_crlf,
+                                     bool allow_dyn, gs_rref enc_stream_out, gs_rref block_out);
+void     sagada_qpack_feed_encoder_stream(uint64_t qp_h, sagada_bytes_t data);
+bool     sagada_qpack_decode_to_text(uint64_t qp_h, sagada_bytes_t hdr_block, gs_rref out);
+
+uint64_t sagada_h3_conn_create(uint64_t quic_conn_h, bool is_server);
+void     sagada_h3_conn_destroy(uint64_t h3_h);
+void     sagada_h3_conn_poll(uint64_t h3_h);
+bool     sagada_h3_conn_peer_settings_ready(uint64_t h3_h);
+uint64_t sagada_h3_conn_quic(uint64_t h3_h);
+
+uint64_t sagada_h3_pop_ready_request(uint64_t h3_h, int64_t *stream_id_out);
+void     sagada_h3_send_interim(uint64_t h3_h, int64_t stream_id, int64_t status_code,
+                                sagada_bytes_t extra_headers_crlf);
+void     sagada_h3_send_response(uint64_t h3_h, int64_t stream_id, uint64_t resp_h, bool head_only);
+
+int64_t  sagada_h3_client_send_request(uint64_t h3_h, sagada_bytes_t method,
+                                       sagada_bytes_t path, sagada_bytes_t authority,
+                                       sagada_bytes_t extra_headers_crlf, sagada_bytes_t body);
+int64_t  sagada_h3_client_poll_response(uint64_t h3_h, int64_t stream_id,
+                                        int64_t *status_out, int64_t *interim_status_out,
+                                        gs_rref interim_hdrs_out, gs_rref hdrs_out, gs_rref body_out);
+
+int64_t  sagada_wt_pop_session(uint64_t h3_h, gs_rref path_out);
+void     sagada_wt_accept(uint64_t h3_h, int64_t session_id);
+void     sagada_wt_reject(uint64_t h3_h, int64_t session_id, int64_t status_code);
+int64_t  sagada_wt_client_connect(uint64_t h3_h, sagada_bytes_t path, sagada_bytes_t authority);
+bool     sagada_wt_is_established(uint64_t h3_h, int64_t session_id);
+int64_t  sagada_wt_open_bi(uint64_t h3_h, int64_t session_id);
+int64_t  sagada_wt_pop_bi(uint64_t h3_h, int64_t session_id);
+int64_t  sagada_wt_open_uni(uint64_t h3_h, int64_t session_id);
+int64_t  sagada_wt_pop_uni(uint64_t h3_h, int64_t session_id);
+bool     sagada_wt_send_datagram(uint64_t h3_h, int64_t session_id, sagada_bytes_t data);
+int64_t  sagada_wt_pop_datagram(uint64_t h3_h, int64_t session_id, gs_rref out);
+void     sagada_wt_send_drain(uint64_t h3_h, int64_t session_id);
+void     sagada_wt_send_close(uint64_t h3_h, int64_t session_id, int64_t err_code, sagada_bytes_t reason);
+bool     sagada_wt_is_draining(uint64_t h3_h, int64_t session_id);
+bool     sagada_wt_is_closed(uint64_t h3_h, int64_t session_id, int64_t *err_out, gs_rref reason_out);
+int64_t  sagada_wt_session_count(uint64_t h3_h);
+int64_t  sagada_wt_session_id_at(uint64_t h3_h, int64_t idx);
+void     sagada_wt_session_path(uint64_t h3_h, int64_t session_id, gs_rref path_out);
+
+uint64_t sagada_h3_server_create(uint64_t tls_ctx_h);
+void     sagada_h3_server_destroy(uint64_t srv_h);
+uint64_t sagada_h3_server_feed_udp(uint64_t srv_h, sagada_bytes_t dgram,
+                                   sagada_bytes_t peer_addr, int64_t peer_port);
+int64_t  sagada_h3_server_pop_tx(uint64_t srv_h, gs_rref pkt_out,
+                                 gs_rref peer_addr_out, int64_t *peer_port_out);
+void     sagada_h3_server_on_timeout(uint64_t srv_h);
+uint64_t sagada_h3_server_pop_request(uint64_t srv_h, uint64_t *h3_conn_out, int64_t *stream_id_out);
+int64_t  sagada_h3_server_conn_count(uint64_t srv_h);
+uint64_t sagada_h3_server_h3_at(uint64_t srv_h, int64_t idx);
+uint64_t sagada_h3_server_quic_at(uint64_t srv_h, int64_t idx);
+
 #ifdef __cplusplus
 }
 #endif

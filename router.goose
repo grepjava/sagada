@@ -236,3 +236,30 @@ fn route_layer_compression(r: Router, route_id: i64) {
 fn route_layer_compression_min_bytes(r: Router, route_id: i64, min_bytes: i64) {
     sagada_router_add_compression_layer(r.handle, route_id, min_bytes);
 }
+
+fn router_append_i64(out: u8[>..]&, v: i64) {
+    if v == 0 { out.append("0"); return; }
+    var x = v;
+    if x < 0 { out.append("-"); x = -x; }
+    var rev: u8[>..] = [];
+    while x > 0 {
+        let d: u8 = ((x % 10) + 48) as u8;
+        rev.push(d);
+        x /= 10;
+    }
+    var i = rev.len - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i -= 1;
+    }
+}
+
+// Advertise HTTP/3 (QUIC) via `Alt-Svc: h3=":<port>"; ma=<max_age_secs>` (RFC 7838 / 9114).
+fn layer_alt_svc(r: Router, port: i64, max_age_secs: i64) {
+    var val: u8[>..] = [];
+    val.append("h3=\":");
+    router_append_i64(val, port);
+    val.append("\"; ma=");
+    router_append_i64(val, max_age_secs);
+    sagada_router_add_set_header_layer(r.handle, 0, "Alt-Svc", val[..], false);
+}

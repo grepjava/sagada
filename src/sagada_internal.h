@@ -277,4 +277,11 @@ void sg_gzip_compress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out);
 bool sg_deflate_decompress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out, int64_t max_out);
 bool sg_gzip_decompress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out, int64_t max_out);
 
+
+/* Shared internal bridges for QUIC / HTTP/3 / QPACK */
+void   *sg_tls_ctx_new_ssl(uint64_t ctx_h);
+int64_t sg_hp_huff_encoded_len(const uint8_t *src, int64_t len);
+void    sg_hp_huff_encode(const uint8_t *src, int64_t len, sg_buf_t *out);
+bool    sg_hp_huff_decode(const uint8_t *src, int64_t len, sg_buf_t *out);
+
 #endif /* SAGADA_INTERNAL_H */
