@@ -264,4 +264,14 @@ bool sg_resp_has_header_cstr(uint64_t resp_h, const char *key);
 void sg_next_request_id_buf(sg_buf_t *out);
 const char *sg_method_name_cstr(int64_t method);
 
+void sg_resp_get_body_raw(uint64_t resp_h, const uint8_t **data_out, int64_t *len_out);
+void sg_resp_set_body_internal(uint64_t resp_h, const uint8_t *data, int64_t len);
+bool sg_resp_get_header_raw(uint64_t resp_h, const char *key,
+                            const uint8_t **val_out, int64_t *len_out);
+void sg_random_bytes(uint8_t *out, size_t n);
+void sg_deflate_compress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out);
+void sg_gzip_compress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out);
+bool sg_deflate_decompress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out, int64_t max_out);
+bool sg_gzip_decompress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out, int64_t max_out);
+
 #endif /* SAGADA_INTERNAL_H */

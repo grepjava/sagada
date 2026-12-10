@@ -66,6 +66,7 @@ typedef struct {
 #define SAGADA_LAYER_RATE_LIMIT        8
 #define SAGADA_LAYER_SET_HEADER        9
 #define SAGADA_LAYER_NORMALIZE_PATH    10
+#define SAGADA_LAYER_COMPRESSION       11
 
 /* WebSocket frame kinds */
 #define SAGADA_WS_INCOMPLETE  0
@@ -256,6 +257,7 @@ void     sagada_router_add_set_header_layer(uint64_t router_h, int64_t route_id,
                                             sagada_bytes_t key, sagada_bytes_t val,
                                             bool only_if_missing);
 void     sagada_router_add_normalize_path_layer(uint64_t router_h, int64_t route_id);
+void     sagada_router_add_compression_layer(uint64_t router_h, int64_t route_id, int64_t min_bytes);
 
 /* Query effective router-level limits before body read */
 int64_t  sagada_router_max_body_bytes(uint64_t router_h, int64_t route_id, int64_t default_limit);
@@ -368,6 +370,52 @@ void     sagada_ws_encode_frame(int64_t opcode, sagada_bytes_t payload, bool fin
                                 uint32_t mask_key, gs_rref out);
 void     sagada_ws_encode_close(int64_t code, sagada_bytes_t reason, bool masked,
                                 uint32_t mask_key, gs_rref out);
+
+
+/* ==========================================================================
+ * Crypto, Signed & Encrypted Cookie Jar & Compression (src/sagada_crypto_gzip.c)
+ * ========================================================================== */
+
+void     sagada_sha256(sagada_bytes_t data, gs_rref out);
+void     sagada_hmac_sha256(sagada_bytes_t key, sagada_bytes_t data, gs_rref out);
+
+void     sagada_cookie_sign(sagada_bytes_t key, sagada_bytes_t name,
+                            sagada_bytes_t value, gs_rref out);
+bool     sagada_cookie_verify(sagada_bytes_t key, sagada_bytes_t name,
+                              sagada_bytes_t signed_val, gs_rref out);
+void     sagada_cookie_encrypt(sagada_bytes_t key, sagada_bytes_t name,
+                               sagada_bytes_t plaintext, gs_rref out);
+bool     sagada_cookie_decrypt(sagada_bytes_t key, sagada_bytes_t name,
+                               sagada_bytes_t sealed, gs_rref out);
+
+void     sagada_deflate_compress(sagada_bytes_t in, gs_rref out);
+bool     sagada_deflate_decompress(sagada_bytes_t in, int64_t max_out, gs_rref out);
+void     sagada_gzip_compress(sagada_bytes_t in, gs_rref out);
+bool     sagada_gzip_decompress(sagada_bytes_t in, int64_t max_out, gs_rref out);
+
+/* ==========================================================================
+ * RUFH Resumable Uploads Store (src/sagada_rufh.c)
+ * ========================================================================== */
+
+uint64_t sagada_rufh_store_create(sagada_bytes_t base_dir, int64_t max_size, int64_t ttl_secs);
+void     sagada_rufh_store_set_ttl_ms(uint64_t store_h, int64_t ttl_ms);
+void     sagada_rufh_store_destroy(uint64_t store_h);
+
+int64_t  sagada_rufh_create(uint64_t store_h, int64_t declared_len,
+                            sagada_bytes_t content_type, sagada_bytes_t initial_body,
+                            bool complete, gs_rref id_out, int64_t *offset_out);
+bool     sagada_rufh_info(uint64_t store_h, sagada_bytes_t upload_id,
+                          int64_t *offset_out, int64_t *declared_len_out,
+                          bool *complete_out, gs_rref path_out);
+int64_t  sagada_rufh_append(uint64_t store_h, sagada_bytes_t upload_id,
+                            int64_t req_offset, sagada_bytes_t chunk,
+                            bool complete, int64_t *new_offset_out);
+bool     sagada_rufh_cancel(uint64_t store_h, sagada_bytes_t upload_id);
+bool     sagada_rufh_read_data(uint64_t store_h, sagada_bytes_t upload_id, gs_rref out);
+int64_t  sagada_rufh_sweep_expired(uint64_t store_h);
+int64_t  sagada_rufh_count(uint64_t store_h);
+int64_t  sagada_rufh_parse_complete(sagada_bytes_t hdr_val);
+void     sagada_rufh_format_limit(uint64_t store_h, gs_rref out);
 
 #ifdef __cplusplus
 }

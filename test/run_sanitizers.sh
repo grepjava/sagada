@@ -23,6 +23,8 @@ C_SRCS=(
     src/sagada_router.c
     src/sagada_state.c
     src/sagada_ws.c
+    src/sagada_crypto_gzip.c
+    src/sagada_rufh.c
     test/c_audit.c
 )
 

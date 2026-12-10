@@ -525,6 +525,15 @@ void sagada_router_add_set_header_layer(uint64_t router_h, int64_t route_id,
     sg_rwlock_wrunlock(&rt->lock);
 }
 
+void sagada_router_add_compression_layer(uint64_t router_h, int64_t route_id, int64_t min_bytes) {
+    if (!router_h) return;
+    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
+    sg_rwlock_wrlock(&rt->lock);
+    sg_layer_t *l = sg_layer_list_push(sg_target_layers(rt, route_id), SAGADA_LAYER_COMPRESSION);
+    if (l) l->i64_param = min_bytes >= 0 ? min_bytes : 256;
+    sg_rwlock_wrunlock(&rt->lock);
+}
+
 void sagada_router_add_normalize_path_layer(uint64_t router_h, int64_t route_id) {
     if (!router_h) return;
     sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
@@ -987,6 +996,66 @@ uint64_t sagada_router_run_layer_before(uint64_t router_h, int64_t route_id, int
     return short_resp;
 }
 
+
+static int sg_select_encoding(const uint8_t *ae, int64_t len) {
+    /* Returns 1 for gzip, 2 for deflate, 0 for none. Respects ;q=0 rejection. */
+    if (!ae || len <= 0) return 0;
+    bool has_gzip = false;
+    bool has_deflate = false;
+    int64_t i = 0;
+    while (i < len) {
+        while (i < len && (ae[i] == ' ' || ae[i] == '	' || ae[i] == ',')) i++;
+        int64_t start = i;
+        while (i < len && ae[i] != ',') i++;
+        int64_t end = i;
+        while (end > start && (ae[end - 1] == ' ' || ae[end - 1] == '	')) end--;
+        if (end <= start) continue;
+
+        /* Split optional ;q=... parameter */
+        int64_t tok_end = start;
+        while (tok_end < end && ae[tok_end] != ';') tok_end++;
+        int64_t tok_trim = tok_end;
+        while (tok_trim > start && (ae[tok_trim - 1] == ' ' || ae[tok_trim - 1] == '	')) tok_trim--;
+
+        bool q_zero = false;
+        if (tok_end < end) {
+            for (int64_t p = tok_end + 1; p + 2 < end; p++) {
+                if ((ae[p] == 'q' || ae[p] == 'Q') && ae[p + 1] == '=') {
+                    int64_t qv = p + 2;
+                    if (qv < end && ae[qv] == '0') {
+                        q_zero = true;
+                        for (int64_t qk = qv + 1; qk < end && ae[qk] != ';'; qk++) {
+                            if (ae[qk] >= '1' && ae[qk] <= '9') { q_zero = false; break; }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (q_zero) continue;
+
+        int64_t tlen = tok_trim - start;
+        if (sg_ieq(ae + start, tlen, (const uint8_t *)"gzip", 4) ||
+            sg_ieq(ae + start, tlen, (const uint8_t *)"x-gzip", 6)) {
+            has_gzip = true;
+        } else if (sg_ieq(ae + start, tlen, (const uint8_t *)"deflate", 7)) {
+            has_deflate = true;
+        }
+    }
+    if (has_gzip) return 1;
+    if (has_deflate) return 2;
+    return 0;
+}
+
+static bool sg_contains_token_icase(const uint8_t *s, int64_t slen, const char *needle) {
+    int64_t nlen = (int64_t)strlen(needle);
+    if (!s || slen < nlen) return false;
+    for (int64_t i = 0; i + nlen <= slen; i++) {
+        if (sg_ieq(s + i, nlen, (const uint8_t *)needle, nlen)) return true;
+    }
+    return false;
+}
+
 void sagada_router_run_layer_after(uint64_t router_h, int64_t route_id, int64_t idx,
                                    uint64_t req_h, uint64_t resp_h, int64_t elapsed_us) {
     if (!router_h || !req_h || !resp_h) return;
@@ -1042,6 +1111,60 @@ void sagada_router_run_layer_after(uint64_t router_h, int64_t route_id, int64_t 
                     sg_resp_set_header_cstr(resp_h, key, l->s2.data, l->s2.len);
                 }
             }
+            break;
+        }
+        case SAGADA_LAYER_COMPRESSION: {
+            int64_t status = sagada_resp_status(resp_h);
+            if (sagada_resp_is_upgraded(resp_h) || status < 200 || status == 204 || status == 304) {
+                break;
+            }
+            if (sg_resp_has_header_cstr(resp_h, "Content-Encoding")) {
+                break;
+            }
+            const uint8_t *body = NULL;
+            int64_t blen = 0;
+            sg_resp_get_body_raw(resp_h, &body, &blen);
+            if (blen <= 0 || blen < l->i64_param) {
+                break;
+            }
+            const uint8_t *ae = NULL;
+            int64_t aelen = 0;
+            if (!sg_req_get_header_raw(req_h, "accept-encoding", &ae, &aelen)) {
+                break;
+            }
+            int enc = sg_select_encoding(ae, aelen);
+            if (enc == 0) break;
+
+            sg_buf_t comp;
+            sg_buf_init(&comp);
+            if (enc == 1) {
+                sg_gzip_compress_buf(body, blen, &comp);
+            } else {
+                sg_deflate_compress_buf(body, blen, &comp);
+            }
+            if (comp.len > 0) {
+                sg_resp_set_body_internal(resp_h, comp.data, comp.len);
+                if (enc == 1) {
+                    sg_resp_set_header_cstr(resp_h, "Content-Encoding", (const uint8_t *)"gzip", 4);
+                } else {
+                    sg_resp_set_header_cstr(resp_h, "Content-Encoding", (const uint8_t *)"deflate", 7);
+                }
+                const uint8_t *vary = NULL;
+                int64_t vlen = 0;
+                if (sg_resp_get_header_raw(resp_h, "Vary", &vary, &vlen) && vlen > 0) {
+                    if (!sg_contains_token_icase(vary, vlen, "accept-encoding")) {
+                        sg_buf_t nv;
+                        sg_buf_init(&nv);
+                        sg_buf_append(&nv, vary, vlen);
+                        sg_buf_append_cstr(&nv, ", Accept-Encoding");
+                        sg_resp_set_header_cstr(resp_h, "Vary", nv.data, nv.len);
+                        sg_buf_free(&nv);
+                    }
+                } else {
+                    sg_resp_set_header_cstr(resp_h, "Vary", (const uint8_t *)"Accept-Encoding", 15);
+                }
+            }
+            sg_buf_free(&comp);
             break;
         }
         case SAGADA_LAYER_TRACE: {

@@ -30,6 +30,7 @@ static const char *sg_status_reason_cstr(int64_t status) {
     switch (status) {
         case 100: return "Continue";
         case 101: return "Switching Protocols";
+        case 104: return "Upload Resumption Supported";
         case 200: return "OK";
         case 201: return "Created";
         case 202: return "Accepted";
@@ -1476,6 +1477,36 @@ void sg_resp_set_header_cstr(uint64_t resp_h, const char *key, const uint8_t *va
 bool sg_resp_has_header_cstr(uint64_t resp_h, const char *key) {
     sagada_bytes_t kb = { (const uint8_t *)key, (int64_t)strlen(key) };
     return sagada_resp_has_header(resp_h, kb);
+}
+
+
+bool sg_resp_get_header_raw(uint64_t resp_h, const char *key,
+                            const uint8_t **val_out, int64_t *len_out) {
+    if (!resp_h || !key) return false;
+    sg_response_t *res = (sg_response_t *)(uintptr_t)resp_h;
+    int64_t klen = (int64_t)strlen(key);
+    for (int64_t i = 0; i < res->headers.len; i++) {
+        if (sg_ieq(res->headers.items[i].key.data, res->headers.items[i].key.len,
+                   (const uint8_t *)key, klen)) {
+            *val_out = res->headers.items[i].val.data ? res->headers.items[i].val.data : (const uint8_t *)"";
+            *len_out = res->headers.items[i].val.len;
+            return true;
+        }
+    }
+    return false;
+}
+
+void sg_resp_get_body_raw(uint64_t resp_h, const uint8_t **data_out, int64_t *len_out) {
+    if (!resp_h) { *data_out = (const uint8_t *)""; *len_out = 0; return; }
+    sg_response_t *res = (sg_response_t *)(uintptr_t)resp_h;
+    *data_out = res->body.data ? res->body.data : (const uint8_t *)"";
+    *len_out  = res->body.len;
+}
+
+void sg_resp_set_body_internal(uint64_t resp_h, const uint8_t *data, int64_t len) {
+    if (!resp_h) return;
+    sg_response_t *res = (sg_response_t *)(uintptr_t)resp_h;
+    sg_buf_set(&res->body, data ? data : (const uint8_t *)"", len);
 }
 
 bool sagada_resp_header_get(uint64_t resp_h, sagada_bytes_t key, gs_rref out) {

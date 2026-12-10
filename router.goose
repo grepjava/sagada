@@ -26,6 +26,7 @@ const LAYER_CONCURRENCY: i64    = 7;
 const LAYER_RATE_LIMIT: i64     = 8;
 const LAYER_SET_HEADER: i64     = 9;
 const LAYER_NORMALIZE_PATH: i64 = 10;
+const LAYER_COMPRESSION: i64    = 11;
 
 // ============================================================================
 // Native FFI Declarations (src/sagada_router.c)
@@ -59,6 +60,7 @@ extern fn sagada_router_add_set_header_layer(router_h: u64, route_id: i64,
                                              key: const u8[:], val: const u8[:],
                                              only_if_missing: bool);
 extern fn sagada_router_add_normalize_path_layer(router_h: u64, route_id: i64);
+extern fn sagada_router_add_compression_layer(router_h: u64, route_id: i64, min_bytes: i64);
 
 extern fn sagada_router_max_body_bytes(router_h: u64, route_id: i64, default_limit: i64) -> i64;
 extern fn sagada_router_timeout_ms(router_h: u64, route_id: i64, default_timeout_ms: i64) -> i64;
@@ -220,4 +222,17 @@ fn route_layer_set_header(r: Router, route_id: i64, key: const u8[:], val: const
 
 fn layer_normalize_path(r: Router) {
     sagada_router_add_normalize_path_layer(r.handle, 0);
+}
+
+fn layer_compression(r: Router) {
+    sagada_router_add_compression_layer(r.handle, 0, 256);
+}
+fn layer_compression_min_bytes(r: Router, min_bytes: i64) {
+    sagada_router_add_compression_layer(r.handle, 0, min_bytes);
+}
+fn route_layer_compression(r: Router, route_id: i64) {
+    sagada_router_add_compression_layer(r.handle, route_id, 256);
+}
+fn route_layer_compression_min_bytes(r: Router, route_id: i64, min_bytes: i64) {
+    sagada_router_add_compression_layer(r.handle, route_id, min_bytes);
 }

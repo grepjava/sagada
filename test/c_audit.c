@@ -296,10 +296,120 @@ static void test_concurrent_router_and_state(void) {
     sagada_router_destroy(rt);
 }
 
+
+static void test_crypto_gzip_engine(void) {
+    struct audit_buf out = {0};
+    struct audit_buf out2 = {0};
+
+    /* NIST FIPS 180-4 SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223... */
+    sagada_sha256(sb("abc"), &out);
+    assert(out.len == 32);
+    assert(out.data[0] == 0xba && out.data[1] == 0x78 && out.data[2] == 0x16 && out.data[3] == 0xbf);
+    assert(out.data[31] == 0xad);
+
+    /* Signed cookie sign / verify / tamper / name-swap */
+    ab_reset(&out);
+    sagada_cookie_sign(sb("key-secret-1"), sb("sid"), sb("user=42"), &out);
+    assert(out.len > 44);
+    ab_reset(&out2);
+    assert(sagada_cookie_verify(sb("key-secret-1"), sb("sid"), (sagada_bytes_t){ out.data, out.len }, &out2));
+    assert(strcmp((char *)out2.data, "user=42") == 0);
+    ab_reset(&out2);
+    assert(!sagada_cookie_verify(sb("key-secret-1"), sb("other"), (sagada_bytes_t){ out.data, out.len }, &out2));
+
+    /* Private AEAD cookie encrypt / decrypt / AAD-swap / tag-tamper */
+    ab_reset(&out);
+    sagada_cookie_encrypt(sb("key-secret-2"), sb("tok"), sb("super-secret-payload"), &out);
+    ab_reset(&out2);
+    assert(sagada_cookie_decrypt(sb("key-secret-2"), sb("tok"), (sagada_bytes_t){ out.data, out.len }, &out2));
+    assert(strcmp((char *)out2.data, "super-secret-payload") == 0);
+    ab_reset(&out2);
+    assert(!sagada_cookie_decrypt(sb("key-secret-2"), sb("wrong"), (sagada_bytes_t){ out.data, out.len }, &out2));
+    out.data[out.len - 2] ^= 1;
+    ab_reset(&out2);
+    assert(!sagada_cookie_decrypt(sb("key-secret-2"), sb("tok"), (sagada_bytes_t){ out.data, out.len }, &out2));
+
+    /* GZIP & Deflate round-trip (empty + multi-KB repetitive payload) */
+    ab_reset(&out);
+    sagada_gzip_compress(sb(""), &out);
+    ab_reset(&out2);
+    assert(sagada_gzip_decompress((sagada_bytes_t){ out.data, out.len }, 65536, &out2));
+    assert(out2.len == 0);
+
+    char big[4096];
+    for (int i = 0; i < (int)sizeof(big); i++) big[i] = (char)('a' + (i % 23));
+    sagada_bytes_t big_b = { (const uint8_t *)big, (int64_t)sizeof(big) };
+    ab_reset(&out);
+    sagada_gzip_compress(big_b, &out);
+    assert(out.len > 18 && out.len < 512);
+    ab_reset(&out2);
+    assert(sagada_gzip_decompress((sagada_bytes_t){ out.data, out.len }, 65536, &out2));
+    assert(out2.len == big_b.len && memcmp(out2.data, big, sizeof(big)) == 0);
+
+    ab_reset(&out);
+    sagada_deflate_compress(big_b, &out);
+    ab_reset(&out2);
+    assert(sagada_deflate_decompress((sagada_bytes_t){ out.data, out.len }, 65536, &out2));
+    assert(out2.len == big_b.len && memcmp(out2.data, big, sizeof(big)) == 0);
+
+    ab_free(&out);
+    ab_free(&out2);
+}
+
+struct rufh_stress_ctx {
+    uint64_t store;
+    int      tid;
+};
+
+static void *rufh_stress_worker(void *arg) {
+    struct rufh_stress_ctx *rc = (struct rufh_stress_ctx *)arg;
+    struct audit_buf id = {0};
+    struct audit_buf data = {0};
+    for (int i = 0; i < 100; i++) {
+        ab_reset(&id);
+        int64_t off = 0;
+        int64_t st = sagada_rufh_create(rc->store, 10, sb("application/octet-stream"), sb("12345"), false, &id, &off);
+        assert(st == 201 && off == 5 && id.len == 32);
+        sagada_bytes_t idb = { id.data, id.len };
+        /* Offset mismatch -> 409 */
+        int64_t noff = 0;
+        assert(sagada_rufh_append(rc->store, idb, 99, sb("x"), false, &noff) == 409 && noff == 5);
+        /* Valid final append -> 200 */
+        assert(sagada_rufh_append(rc->store, idb, 5, sb("67890"), true, &noff) == 200 && noff == 10);
+        ab_reset(&data);
+        assert(sagada_rufh_read_data(rc->store, idb, &data) && data.len == 10 && memcmp(data.data, "1234567890", 10) == 0);
+        assert(sagada_rufh_cancel(rc->store, idb));
+    }
+    ab_free(&id);
+    ab_free(&data);
+    return NULL;
+}
+
+static void test_rufh_engine(void) {
+    assert(sagada_rufh_parse_complete(sb("?1")) == 1);
+    assert(sagada_rufh_parse_complete(sb(" ?0 ")) == 0);
+    assert(sagada_rufh_parse_complete(sb("true")) == -1);
+
+    uint64_t store = sagada_rufh_store_create(sb(""), 1024, 60);
+    assert(store != 0);
+    pthread_t th[4];
+    struct rufh_stress_ctx ctxs[4];
+    for (int t = 0; t < 4; t++) {
+        ctxs[t].store = store;
+        ctxs[t].tid   = t;
+        assert(pthread_create(&th[t], NULL, rufh_stress_worker, &ctxs[t]) == 0);
+    }
+    for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+    assert(sagada_rufh_count(store) == 0);
+    sagada_rufh_store_destroy(store);
+}
+
 int main(void) {
     test_http_engine();
     test_ws_engine();
     test_concurrent_router_and_state();
+    test_crypto_gzip_engine();
+    test_rufh_engine();
     printf("c_audit: ALL C11 ENGINE & CONCURRENCY CHECKS PASSED!\n");
     return 0;
 }

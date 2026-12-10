@@ -2,7 +2,7 @@
 
 An Axum-inspired ergonomic async web framework for [The Goose Programming Language](https://github.com/aardappel/goose), built on top of [`baguio`](../baguio) as its Tokio-style work-stealing async runtime.
 
-`sagada` pairs a zero-warning C11 HTTP/1.1, radix-tree routing, state, and RFC 6455 WebSocket engine (compiled automatically via Goose's package build sidecar [`sagada.build`](sagada.build)) with idiomatic Goose APIs for routing, extractors, responses, Tower-HTTP middleware layers, multi-core HTTP/1.1 servers, async `coro fn` handlers, WebSockets, Server-Sent Events (SSE), static file serving, and in-memory testing.
+`sagada` pairs a zero-warning, zero-dependency C11 HTTP/1.1, radix-tree routing, state, crypto/GZIP, RFC 6455 WebSocket, and RUFH resumable-upload engine (compiled automatically via Goose's package build sidecar [`sagada.build`](sagada.build)) with idiomatic Goose APIs for routing, extractors, responses, Tower-HTTP middleware layers, multi-core TCP & Unix domain socket HTTP/1.1 servers, async `coro fn` handlers, chunked streaming, RUFH resumable uploads, compression, signed/encrypted cookies, WebSockets, SSE, static file serving, and in-memory testing.
 
 ---
 
@@ -67,6 +67,11 @@ All networking, event loops, work-stealing scheduling, buffered I/O, timers, can
 | `axum::extract::ws::WebSocketUpgrade` | `ws_begin_upgrade`, `ws_try_next`, `ws_wait_readable`, `ws_try_flush`, `ws_wait_writable`, `ws_payload`, `ws_queue_*` | [`ws.goose`](ws.goose), [`src/sagada_ws.c`](src/sagada_ws.c) |
 | `axum::response::Sse` | `sse_begin`, `sse_queue_event`, `sse_queue_data`, `sse_queue_comment`, `sse_try_flush`, `sse_wait_writable` | [`sse.goose`](sse.goose) |
 | `tower_http::services::ServeDir` / `ServeFile` | `serve_dir`, `serve_file`, `static_fs_start` + `static_fs_finish` (async via `baguio::fs_read`), ETag/304, Range/206/416, traversal guard | [`static_files.goose`](static_files.goose) |
+| `axum::body::Body` chunked streaming | `stream_begin`, `stream_queue_chunk`, `stream_queue_finish`, `stream_try_flush`, `stream_wait_writable` | [`stream.goose`](stream.goose) |
+| IETF **RUFH** (`draft-ietf-httpbis-resumable-upload`) | `RufhStore`, `rufh_dispatch`, `rufh_queue_104` (`104`), `POST`/`HEAD`/`PATCH`/`DELETE`, atomic `.part`→`.done`, TTL sweep | [`rufh.goose`](rufh.goose), [`src/sagada_rufh.c`](src/sagada_rufh.c) |
+| `tower_http::compression` (`gzip`/`deflate`) | `layer_compression`, `layer_compression_min_bytes`, `gzip_*`, `deflate_*`, `Vary: Accept-Encoding` | [`compression.goose`](compression.goose), [`src/sagada_crypto_gzip.c`](src/sagada_crypto_gzip.c) |
+| `axum_extra::extract::cookie::{Signed,Private}CookieJar` | `set_signed_cookie`, `signed_cookie*` (HMAC-SHA256), `set_private_cookie`, `private_cookie*` (ChaCha20-Poly1305 + AAD + key rotation) | [`cookies.goose`](cookies.goose), [`src/sagada_crypto_gzip.c`](src/sagada_crypto_gzip.c) |
+| Unix Domain Socket HTTP/1.1 server | `start_unix_server`, `start_async_unix_server`, `serve_unix_with_shutdown` on `baguio::UnixListener` | [`server.goose`](server.goose) |
 | `tower::ServiceExt::oneshot` | `oneshot_req`, `test_get`, `test_post`, `test_post_json`, `test_request`, `http_client_*` | [`testing.goose`](testing.goose) |
 
 ---
@@ -159,6 +164,10 @@ sagada/
 ├── server.goose           # Multi-core HTTP/1.1 server (sync & async coro fn) on baguio
 ├── ws.goose               # RFC 6455 WebSocket upgrade & non-blocking frame API
 ├── sse.goose              # Server-Sent Events (text/event-stream) streaming API
+├── stream.goose           # HTTP/1.1 Transfer-Encoding: chunked streaming response API
+├── rufh.goose             # RUFH Resumable Uploads (104/POST/HEAD/PATCH/DELETE + store)
+├── compression.goose      # RFC 1951 Deflate & RFC 1952 GZIP helpers
+├── cookies.goose          # Signed (HMAC-SHA256) & Private (ChaCha20-Poly1305) CookieJar
 ├── static_files.goose     # ServeDir / ServeFile, ETag/304, Range/206/416, async baguio::fs
 ├── testing.goose          # In-memory oneshot TestClient & non-blocking HTTP/1.1 test client
 ├── include/sagada.h       # Public C11 FFI header
@@ -167,17 +176,19 @@ sagada/
 │   ├── sagada_http.c      # HTTP/1.1 parser, chunked/multipart/query/cookie codecs, serializer
 │   ├── sagada_router.c    # Compressed segment radix tree, nest/merge, built-in layer engine
 │   ├── sagada_state.c     # Rwlock StateStore, token-bucket RateLimiter, lock-free Metrics
-│   └── sagada_ws.c        # Self-contained SHA-1, Base64, RFC 6455 frame codec
+│   ├── sagada_ws.c        # Self-contained SHA-1, Base64, RFC 6455 frame codec
+│   ├── sagada_crypto_gzip.c # SHA-256, HMAC-SHA256, ChaCha20-Poly1305, Base64url, Deflate/GZIP
+│   └── sagada_rufh.c      # Thread-safe RUFH resumable upload session store (memory/disk)
 ├── examples/
 │   ├── hello_world.goose  # Concise quickstart with live loopback requests
 │   ├── rest_api.goose     # Nested `/api/v1` JSON CRUD API + Bearer auth + StateStore
 │   ├── websocket_chat.goose # Live WebSocket echo + SSE stream on async server
 │   └── http_bench.goose   # Multi-core keep-alive throughput benchmark
 └── test/
-    ├── run_tests.sh       # Automated runner for all 9 Goose test suites
+    ├── run_tests.sh       # Automated runner for all 11 Goose test suites
     ├── run_sanitizers.sh  # Strict C11 warning/hardening + UBSan/ASan/TSan audit
     ├── c_audit.c          # Standalone multi-threaded C11 engine stress harness
-    └── test_*.goose       # 9 comprehensive unit, integration, protocol, and soak suites
+    └── test_*.goose       # 11 comprehensive unit, integration, protocol, and soak suites
 ```
 
 ---
@@ -196,7 +207,7 @@ Measured on Linux x86\_64 using [`examples/http_bench.goose`](examples/http_benc
 ## Running Tests & Audits
 
 ```bash
-# Run all 9 Goose unit, protocol, integration, WebSocket, SSE, static-file, and soak suites
+# Run all 11 Goose unit, protocol, integration, WebSocket, SSE, static-file, and soak suites
 bash test/run_tests.sh
 
 # Run strict C11 warning/hardening audit (-Wall -Wextra -Werror -Wpedantic -Wshadow) + UBSan/ASan/TSan

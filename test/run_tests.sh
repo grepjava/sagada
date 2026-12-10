@@ -32,6 +32,8 @@ TESTS=(
     test/test_websocket.goose
     test/test_static_files.goose
     test/test_bench_soak.goose
+    test/test_rufh_uploads.goose
+    test/test_phase7_features.goose
 )
 
 TMP_DIR="$(mktemp -d /tmp/sagada_tests.XXXXXX)"

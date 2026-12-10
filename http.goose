@@ -26,6 +26,7 @@ const METHOD_CONNECT: i64 = 9;
 
 const STATUS_CONTINUE: i64              = 100;
 const STATUS_SWITCHING_PROTOCOLS: i64   = 101;
+const STATUS_UPLOAD_RESUMPTION_SUPPORTED: i64 = 104;
 const STATUS_OK: i64                    = 200;
 const STATUS_CREATED: i64               = 201;
 const STATUS_ACCEPTED: i64              = 202;
