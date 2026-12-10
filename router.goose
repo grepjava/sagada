@@ -27,6 +27,8 @@ const LAYER_RATE_LIMIT: i64     = 8;
 const LAYER_SET_HEADER: i64     = 9;
 const LAYER_NORMALIZE_PATH: i64 = 10;
 const LAYER_COMPRESSION: i64    = 11;
+const LAYER_TRACE_CONTEXT: i64  = 12;
+const LAYER_TRACE_JSON: i64     = 13;
 
 // ============================================================================
 // Native FFI Declarations (src/sagada_router.c)

@@ -1137,6 +1137,7 @@ uint64_t sagada_h2_conn_pop_ready_stream(uint64_t h2_h, int64_t *stream_id_out) 
             }
 
             uint64_t req_h = sagada_req_create();
+            if (req_h) sagada_req_set_proto(req_h, 2);
             sagada_bytes_t tb = { path, path_len };
             sagada_bytes_t bb = { s->req_body.data ? s->req_body.data : (const uint8_t *)"", s->req_body.len };
             sagada_req_init_direct(req_h, method, tb, bb);

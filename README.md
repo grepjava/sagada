@@ -76,6 +76,7 @@ All networking, event loops, work-stealing scheduling, buffered I/O, timers, can
 | `hyper` HTTP/2 (RFC 9113 + HPACK RFC 7541) | `H2Conn`, `HpackCodec`, `start_h2c_server`, multiplexed streams, flow control, `GOAWAY`, `104` interim `HEADERS` | [`http2.goose`](http2.goose), [`src/sagada_h2.c`](src/sagada_h2.c) |
 | HTTP/3 (RFC 9114 + QUIC v1 + QPACK RFC 9204) | `QuicEndpoint`/`QuicConn`, `H3Server`/`H3Conn`, `QpackCodec`, `start_h3_server` on `baguio::UdpSocket`, PTO loss recovery, connection migration, `layer_alt_svc`, HTTP/3 `104` RUFH | [`quic.goose`](quic.goose), [`http3.goose`](http3.goose), [`src/sagada_quic.c`](src/sagada_quic.c), [`src/sagada_h3.c`](src/sagada_h3.c) |
 | WebTransport over HTTP/3 (`draft-ietf-webtrans-http3`) | `WtSession`, Extended `CONNECT`, bi/uni streams (`0x41`/`0x54`), RFC 9297 datagrams, `DRAIN`/`CLOSE` capsules, `run_h3_wt_worker` | [`webtransport.goose`](webtransport.goose), [`src/sagada_h3.c`](src/sagada_h3.c) |
+| Prometheus `/metrics`, W3C `traceparent`, JSON logs | `prometheus_handler`, `baguio_render_prometheus`, `layer_trace_context`, `layer_trace_json*`, `AccessLogSink` | [`observability.goose`](observability.goose), [`src/sagada_obs.c`](src/sagada_obs.c) |
 | `tower::ServiceExt::oneshot` | `oneshot_req`, `test_get`, `test_post`, `test_post_json`, `test_request`, `http_client_*` | [`testing.goose`](testing.goose) |
 
 ---
@@ -178,6 +179,7 @@ sagada/
 ├── compression.goose      # RFC 1951 Deflate & RFC 1952 GZIP helpers
 ├── cookies.goose          # Signed (HMAC-SHA256) & Private (ChaCha20-Poly1305) CookieJar
 ├── static_files.goose     # ServeDir / ServeFile, ETag/304, Range/206/416, async baguio::fs
+├── observability.goose    # Prometheus /metrics (sagada + baguio), W3C traceparent, JSON logs
 ├── testing.goose          # In-memory oneshot TestClient & non-blocking HTTP/1.1 test client
 ├── include/sagada.h       # Public C11 FFI header
 ├── src/
@@ -191,18 +193,20 @@ sagada/
 │   ├── sagada_tls.c       # OpenSSL memory-BIO TLS 1.3 / ALPN / SNI / cert hot-reload
 │   ├── sagada_h2.c        # Pure C11 RFC 9113 HTTP/2 & RFC 7541 HPACK + Huffman engine
 │   ├── sagada_quic.c      # RFC 9000/9001/9002/9221 QUIC v1 transport + OpenSSL QUIC-TLS
-│   └── sagada_h3.c        # RFC 9114 HTTP/3, RFC 9204 QPACK, RFC 9297 Datagrams & WebTransport
+│   ├── sagada_h3.c        # RFC 9114 HTTP/3, RFC 9204 QPACK, RFC 9297 Datagrams & WebTransport
+│   └── sagada_obs.c       # W3C Trace Context (traceparent/tracestate), JSON logs & AccessLogSink
 ├── examples/
 │   ├── hello_world.goose  # Concise quickstart with live loopback requests
 │   ├── rest_api.goose     # Nested `/api/v1` JSON CRUD API + Bearer auth + StateStore
 │   ├── websocket_chat.goose # Live WebSocket echo + SSE stream on async server
 │   ├── webtransport_server.goose # Live HTTP/3 + WebTransport bi-stream & datagram echo demo
+│   ├── observability_server.goose # Prometheus /metrics + W3C traceparent + JSON access log demo
 │   └── http_bench.goose   # Multi-core keep-alive throughput benchmark
 └── test/
-    ├── run_tests.sh       # Automated runner for all 15 Goose test suites
+    ├── run_tests.sh       # Automated runner for all 16 Goose test suites
     ├── run_sanitizers.sh  # Strict C11 warning/hardening + UBSan/ASan/TSan audit
     ├── c_audit.c          # Standalone multi-threaded C11 engine stress harness
-    └── test_*.goose       # 15 comprehensive unit, integration, protocol, and soak suites
+    └── test_*.goose       # 16 comprehensive unit, integration, protocol, and soak suites
 ```
 
 ---
@@ -221,7 +225,7 @@ Measured on Linux x86\_64 using [`examples/http_bench.goose`](examples/http_benc
 ## Running Tests & Audits
 
 ```bash
-# Run all 15 Goose unit, protocol, integration, WebSocket, SSE, static-file, and soak suites
+# Run all 16 Goose unit, protocol, integration, WebSocket, SSE, static-file, and soak suites
 bash test/run_tests.sh
 
 # Run strict C11 warning/hardening audit (-Wall -Wextra -Werror -Wpedantic -Wshadow) + UBSan/ASan/TSan

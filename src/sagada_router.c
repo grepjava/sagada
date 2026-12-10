@@ -543,6 +543,27 @@ void sagada_router_add_normalize_path_layer(uint64_t router_h, int64_t route_id)
     sg_rwlock_wrunlock(&rt->lock);
 }
 
+void sagada_router_add_trace_context_layer(uint64_t router_h, int64_t route_id) {
+    if (!router_h) return;
+    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
+    sg_rwlock_wrlock(&rt->lock);
+    sg_layer_list_push(sg_target_layers(rt, route_id), SAGADA_LAYER_TRACE_CONTEXT);
+    sg_rwlock_wrunlock(&rt->lock);
+}
+
+void sagada_router_add_trace_json_layer(uint64_t router_h, int64_t route_id,
+                                        uint64_t sink_handle, bool emit_stderr) {
+    if (!router_h) return;
+    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
+    sg_rwlock_wrlock(&rt->lock);
+    sg_layer_t *l = sg_layer_list_push(sg_target_layers(rt, route_id), SAGADA_LAYER_TRACE_JSON);
+    if (l) {
+        l->u64_param  = sink_handle;
+        l->bool_param = emit_stderr;
+    }
+    sg_rwlock_wrunlock(&rt->lock);
+}
+
 /* ==========================================================================
  * Effective Layer Resolution (idx 0 = outermost .. count-1 = innermost)
  * ========================================================================== */
@@ -988,6 +1009,11 @@ uint64_t sagada_router_run_layer_before(uint64_t router_h, int64_t route_id, int
             }
             break;
         }
+        case SAGADA_LAYER_TRACE_CONTEXT:
+        case SAGADA_LAYER_TRACE_JSON: {
+            sg_w3c_apply_before(req_h);
+            break;
+        }
         default:
             break;
     }
@@ -1178,6 +1204,15 @@ void sagada_router_run_layer_after(uint64_t router_h, int64_t route_id, int64_t 
                         (long long)sagada_resp_status(resp_h),
                         (long long)elapsed_us);
             }
+            break;
+        }
+        case SAGADA_LAYER_TRACE_CONTEXT: {
+            sg_w3c_apply_after(req_h, resp_h);
+            break;
+        }
+        case SAGADA_LAYER_TRACE_JSON: {
+            sg_w3c_apply_after(req_h, resp_h);
+            sg_trace_emit_json(req_h, resp_h, elapsed_us, l->u64_param, l->bool_param);
             break;
         }
         default:

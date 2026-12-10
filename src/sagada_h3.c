@@ -1253,6 +1253,7 @@ uint64_t sagada_h3_pop_ready_request(uint64_t h3_h, int64_t *stream_id_out) {
         }
 
         uint64_t req_h = sagada_req_create();
+        if (req_h) sagada_req_set_proto(req_h, 3);
         if (!req_h) return 0;
         sagada_req_init_direct(req_h, method,
                                (sagada_bytes_t){ path_p, path_l },

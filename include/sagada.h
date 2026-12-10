@@ -67,6 +67,8 @@ typedef struct {
 #define SAGADA_LAYER_SET_HEADER        9
 #define SAGADA_LAYER_NORMALIZE_PATH    10
 #define SAGADA_LAYER_COMPRESSION       11
+#define SAGADA_LAYER_TRACE_CONTEXT     12
+#define SAGADA_LAYER_TRACE_JSON        13
 
 /* WebSocket frame kinds */
 #define SAGADA_WS_INCOMPLETE  0
@@ -135,6 +137,8 @@ int64_t  sagada_req_feed_chunked(uint64_t req_h, sagada_bytes_t data,
 /* Request metadata getters */
 int64_t  sagada_req_method(uint64_t req_h);
 int64_t  sagada_req_http_minor(uint64_t req_h);
+int64_t  sagada_req_proto(uint64_t req_h);
+void     sagada_req_set_proto(uint64_t req_h, int64_t proto_ver);
 bool     sagada_req_keep_alive(uint64_t req_h);
 bool     sagada_req_is_chunked(uint64_t req_h);
 bool     sagada_req_expect_continue(uint64_t req_h);
@@ -277,6 +281,9 @@ void     sagada_router_add_set_header_layer(uint64_t router_h, int64_t route_id,
                                             bool only_if_missing);
 void     sagada_router_add_normalize_path_layer(uint64_t router_h, int64_t route_id);
 void     sagada_router_add_compression_layer(uint64_t router_h, int64_t route_id, int64_t min_bytes);
+void     sagada_router_add_trace_context_layer(uint64_t router_h, int64_t route_id);
+void     sagada_router_add_trace_json_layer(uint64_t router_h, int64_t route_id,
+                                            uint64_t sink_handle, bool emit_stderr);
 
 /* Query effective router-level limits before body read */
 int64_t  sagada_router_max_body_bytes(uint64_t router_h, int64_t route_id, int64_t default_limit);
@@ -347,6 +354,12 @@ void     sagada_metrics_on_sse_start(uint64_t m_h);
 void     sagada_metrics_on_timeout(uint64_t m_h);
 void     sagada_metrics_on_rate_limited(uint64_t m_h);
 void     sagada_metrics_on_body_limit(uint64_t m_h);
+void     sagada_metrics_on_request_proto(uint64_t m_h, int64_t proto_ver, int64_t status,
+                                         int64_t bytes_in, int64_t bytes_out, int64_t duration_us);
+void     sagada_metrics_observe_duration_us(uint64_t m_h, int64_t duration_us);
+void     sagada_metrics_on_wt_session(uint64_t m_h);
+void     sagada_metrics_on_wt_datagram(uint64_t m_h, bool is_tx);
+void     sagada_metrics_on_rufh_event(uint64_t m_h, int64_t kind);
 
 int64_t  sagada_metrics_total_requests(uint64_t m_h);
 int64_t  sagada_metrics_active_conns(uint64_t m_h);
@@ -361,6 +374,20 @@ int64_t  sagada_metrics_ws_upgrades(uint64_t m_h);
 int64_t  sagada_metrics_sse_streams(uint64_t m_h);
 int64_t  sagada_metrics_timeouts(uint64_t m_h);
 int64_t  sagada_metrics_rate_limited(uint64_t m_h);
+int64_t  sagada_metrics_body_limit(uint64_t m_h);
+int64_t  sagada_metrics_http1_requests(uint64_t m_h);
+int64_t  sagada_metrics_http2_requests(uint64_t m_h);
+int64_t  sagada_metrics_http3_requests(uint64_t m_h);
+int64_t  sagada_metrics_wt_sessions(uint64_t m_h);
+int64_t  sagada_metrics_wt_datagrams_in(uint64_t m_h);
+int64_t  sagada_metrics_wt_datagrams_out(uint64_t m_h);
+int64_t  sagada_metrics_rufh_created(uint64_t m_h);
+int64_t  sagada_metrics_rufh_completed(uint64_t m_h);
+int64_t  sagada_metrics_rufh_resumed(uint64_t m_h);
+int64_t  sagada_metrics_latency_count(uint64_t m_h);
+int64_t  sagada_metrics_latency_sum_us(uint64_t m_h);
+int64_t  sagada_metrics_latency_bucket(uint64_t m_h, int64_t idx);
+void     sagada_metrics_render_prometheus(uint64_t m_h, gs_rref out);
 
 /* Monotonic clock & unique request id generator */
 int64_t  sagada_monotonic_ns(void);
@@ -604,6 +631,31 @@ uint64_t sagada_h3_server_pop_request(uint64_t srv_h, uint64_t *h3_conn_out, int
 int64_t  sagada_h3_server_conn_count(uint64_t srv_h);
 uint64_t sagada_h3_server_h3_at(uint64_t srv_h, int64_t idx);
 uint64_t sagada_h3_server_quic_at(uint64_t srv_h, int64_t idx);
+
+/* ==========================================================================
+ * Production Observability: W3C Trace Context & Structured JSON Logs (sagada_obs.c)
+ * ========================================================================== */
+
+int64_t  sagada_unix_time_ms(void);
+bool     sagada_w3c_parse_traceparent(sagada_bytes_t hdr,
+                                      gs_rref trace_id_out,
+                                      gs_rref parent_id_out,
+                                      gs_rref flags_out);
+void     sagada_w3c_generate_traceparent(gs_rref out);
+bool     sagada_w3c_format_traceparent(sagada_bytes_t trace_id,
+                                       sagada_bytes_t span_id,
+                                       sagada_bytes_t flags,
+                                       gs_rref out);
+void     sagada_w3c_tracestate_upsert(sagada_bytes_t existing,
+                                      sagada_bytes_t vendor_key,
+                                      sagada_bytes_t vendor_val,
+                                      gs_rref out);
+
+uint64_t sagada_log_sink_create(int64_t max_entries);
+void     sagada_log_sink_destroy(uint64_t sink_h);
+int64_t  sagada_log_sink_count(uint64_t sink_h);
+bool     sagada_log_sink_get(uint64_t sink_h, int64_t idx, gs_rref out);
+void     sagada_log_sink_clear(uint64_t sink_h);
 
 #ifdef __cplusplus
 }

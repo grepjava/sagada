@@ -208,6 +208,10 @@ fn rufh_handle_create(ctx: Context, store: RufhStore, mount_prefix: const u8[:],
         return internal_error("Failed to create upload session");
     }
 
+    if ctx.metrics.handle != 0 {
+        sagada_metrics_on_rufh_event(ctx.metrics.handle, 1);
+        if complete { sagada_metrics_on_rufh_event(ctx.metrics.handle, 2); }
+    }
     let loc = rufh_make_location(mount_prefix, upload_id[..]);
     if send_104 {
         rufh_queue_104(ctx, loc[..], store);
@@ -295,6 +299,10 @@ fn rufh_handle_patch(ctx: Context, store: RufhStore, upload_id: const u8[:]) -> 
         return internal_error("Failed to append upload chunk");
     }
 
+    if ctx.metrics.handle != 0 {
+        sagada_metrics_on_rufh_event(ctx.metrics.handle, 3);
+        if st == STATUS_OK { sagada_metrics_on_rufh_event(ctx.metrics.handle, 2); }
+    }
     let off_str = rufh_format_i64(new_offset);
     var res = if st == STATUS_OK { text(STATUS_OK, "Upload complete") } else { no_content() };
     res = with_header(res, "Upload-Offset", off_str[..]);

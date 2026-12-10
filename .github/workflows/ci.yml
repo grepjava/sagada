@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  c11-sanitizers-linux:
+    name: Linux C11 Strict + ASan + UBSan + TSan (epoll)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sagada
+        uses: actions/checkout@v4
+
+      - name: Install toolchain & OpenSSL 3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc libssl-dev
+
+      - name: Run strict C11 + UBSan + ASan + TSan audit
+        env:
+          CC: gcc
+          REQUIRE_SANITIZERS: "1"
+        run: bash test/run_sanitizers.sh
+
+  c11-sanitizers-macos:
+    name: macOS C11 Strict + ASan + UBSan (kqueue)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout sagada
+        uses: actions/checkout@v4
+
+      - name: Install OpenSSL 3 via Homebrew
+        run: brew install openssl@3
+
+      - name: Run strict C11 + ASan + UBSan audit
+        env:
+          CC: clang
+        run: bash test/run_sanitizers.sh
+
+  c11-audit-windows:
+    name: Windows C11 Strict Audit (WSAPoll / SRWLOCK / BCrypt)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout sagada
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 toolchain & OpenSSL 3
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-openssl
+
+      - name: Run strict C11 audit on Windows
+        env:
+          CC: gcc
+        run: bash test/run_sanitizers.sh
+
+  goose-suites-linux:
+    name: Linux Full Goose Test Suite (16 suites + examples)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sagada
+        uses: actions/checkout@v4
+        with:
+          path: sagada
+
+      - name: Checkout sibling baguio runtime
+        uses: actions/checkout@v4
+        with:
+          repository: grepjava/baguio
+          path: baguio
+
+      - name: Install OpenSSL 3 headers & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc libssl-dev curl tar
+
+      - name: Install Goose compiler
+        id: goose
+        run: |
+          GOOSE_URL="$(curl -fsSL https://api.github.com/repos/the-goose-lang/goose/releases/latest \
+            | grep -Eo 'https://[^"]+linux-x64\.(tar\.gz|zip)' | head -n 1 || true)"
+          if [ -z "$GOOSE_URL" ]; then
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No prebuilt Linux Goose release archive found; skipping Goose suite step."
+            exit 0
+          fi
+          mkdir -p "$HOME/.goose"
+          curl -fsSL "$GOOSE_URL" -o /tmp/goose.tar.gz
+          tar -xzf /tmp/goose.tar.gz -C "$HOME/.goose"
+          GOOSE_BIN="$(find "$HOME/.goose" -type f -name goose -executable | head -n 1)"
+          STDLIB_DIR="$(find "$HOME/.goose" -type d -name stdlib | head -n 1)"
+          echo "GOOSE=$GOOSE_BIN" >> "$GITHUB_ENV"
+          echo "GOOSE_STDLIB=$STDLIB_DIR" >> "$GITHUB_ENV"
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run all 16 Sagada Goose test suites
+        if: steps.goose.outputs.installed == 'true'
+        working-directory: sagada
+        run: bash test/run_tests.sh

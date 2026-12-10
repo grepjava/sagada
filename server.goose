@@ -226,7 +226,9 @@ fn conn_queue_response(c: ConnState&, res: Response, record_metrics: bool) {
 
     if record_metrics && c.metrics.handle != 0 {
         let bytes_in = c.head_bytes_in + sagada_req_body_len(c.req.handle);
-        sagada_metrics_on_request(c.metrics.handle, status_code, bytes_in, bytes_out);
+        let t0 = sagada_req_start_ns(c.req.handle);
+        let dur_us = if t0 > 0 { (sagada_monotonic_ns() - t0) / 1000 } else { 0 };
+        sagada_metrics_on_request_proto(c.metrics.handle, 1, status_code, bytes_in, bytes_out, dur_us);
     }
     response_destroy(res);
     c.phase = CONN_FLUSH_RESP;
@@ -1257,7 +1259,9 @@ fn h2c_dispatch_ready<H, M>(c: H2cConnState&) {
         let is_head     = sagada_req_method(req.handle) == METHOD_HEAD;
         sagada_h2_conn_send_response(c.h2.handle, sid, res.handle, is_head);
         if c.metrics.handle != 0 {
-            sagada_metrics_on_request(c.metrics.handle, status_code, bytes_in, bytes_out);
+            let t0 = sagada_req_start_ns(req.handle);
+            let dur_us = if t0 > 0 { (sagada_monotonic_ns() - t0) / 1000 } else { 0 };
+            sagada_metrics_on_request_proto(c.metrics.handle, 2, status_code, bytes_in, bytes_out, dur_us);
         }
         response_destroy(res);
         sagada_req_destroy(req.handle);
@@ -1590,7 +1594,9 @@ fn tls_h2_dispatch_ready<H, M>(c: TlsConnState&) {
         let is_head     = sagada_req_method(req.handle) == METHOD_HEAD;
         sagada_h2_conn_send_response(c.h2.handle, sid, res.handle, is_head);
         if c.metrics.handle != 0 {
-            sagada_metrics_on_request(c.metrics.handle, status_code, bytes_in, bytes_out);
+            let t0 = sagada_req_start_ns(req.handle);
+            let dur_us = if t0 > 0 { (sagada_monotonic_ns() - t0) / 1000 } else { 0 };
+            sagada_metrics_on_request_proto(c.metrics.handle, 2, status_code, bytes_in, bytes_out, dur_us);
         }
         response_destroy(res);
         sagada_req_destroy(req.handle);
@@ -1714,7 +1720,9 @@ fn tls_h1_process<H, M>(c: TlsConnState&) {
         let bytes_out = wire.len;
         let _ = tls_write_plain(c.tls, wire[..]);
         if c.metrics.handle != 0 {
-            sagada_metrics_on_request(c.metrics.handle, status_code, bytes_in, bytes_out);
+            let t0 = sagada_req_start_ns(c.req.handle);
+            let dur_us = if t0 > 0 { (sagada_monotonic_ns() - t0) / 1000 } else { 0 };
+            sagada_metrics_on_request_proto(c.metrics.handle, 1, status_code, bytes_in, bytes_out, dur_us);
         }
         response_destroy(res);
 
@@ -2022,7 +2030,9 @@ fn step_h3_task<H, M, Wt>(frame: H3Task&, ev: baguio::Event) -> baguio::PollStep
                 let is_head = sagada_req_method(req.handle) == METHOD_HEAD;
                 h3_send_response(h3, sid, res, is_head);
                 if s.metrics.handle != 0 {
-                    sagada_metrics_on_request(s.metrics.handle, status_code, bytes_in, bytes_out);
+                    let t0 = sagada_req_start_ns(req.handle);
+                    let dur_us = if t0 > 0 { (sagada_monotonic_ns() - t0) / 1000 } else { 0 };
+                    sagada_metrics_on_request_proto(s.metrics.handle, 3, status_code, bytes_in, bytes_out, dur_us);
                 }
                 response_destroy(res);
                 request_destroy(req);

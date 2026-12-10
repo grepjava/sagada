@@ -140,6 +140,8 @@ extern fn sagada_req_feed_chunked(req_h: u64, data: const u8[:],
 
 extern fn sagada_req_method(req_h: u64) -> i64;
 extern fn sagada_req_http_minor(req_h: u64) -> i64;
+extern fn sagada_req_proto(req_h: u64) -> i64;
+extern fn sagada_req_set_proto(req_h: u64, proto_ver: i64);
 extern fn sagada_req_keep_alive(req_h: u64) -> bool;
 extern fn sagada_req_is_chunked(req_h: u64) -> bool;
 extern fn sagada_req_expect_continue(req_h: u64) -> bool;

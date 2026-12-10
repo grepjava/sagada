@@ -38,6 +38,7 @@ TESTS=(
     test/test_tls.goose
     test/test_http3.goose
     test/test_webtransport.goose
+    test/test_observability.goose
 )
 
 TMP_DIR="$(mktemp -d /tmp/sagada_tests.XXXXXX)"

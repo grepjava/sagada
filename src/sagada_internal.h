@@ -246,6 +246,7 @@ static inline void sg_rref_append(gs_rref out, const void *data, int64_t len) {
 
 /* Internal bridge between sagada_http.c and sagada_router.c */
 void sg_req_get_path_raw(uint64_t req_h, const uint8_t **data_out, int64_t *len_out);
+void sg_req_get_matched_path_raw(uint64_t req_h, const uint8_t **data_out, int64_t *len_out);
 bool sg_req_get_header_raw(uint64_t req_h, const char *key,
                            const uint8_t **val_out, int64_t *len_out);
 void sg_req_set_path_internal(uint64_t req_h, const uint8_t *data, int64_t len);
@@ -283,5 +284,16 @@ void   *sg_tls_ctx_new_ssl(uint64_t ctx_h);
 int64_t sg_hp_huff_encoded_len(const uint8_t *src, int64_t len);
 void    sg_hp_huff_encode(const uint8_t *src, int64_t len, sg_buf_t *out);
 bool    sg_hp_huff_decode(const uint8_t *src, int64_t len, sg_buf_t *out);
+
+/* Shared internal bridges for Phase 10 Observability (sagada_obs.c) */
+bool sg_w3c_parse_traceparent_raw(const uint8_t *hdr, int64_t len,
+                                  char trace_id_out[33],
+                                  char parent_id_out[17],
+                                  char flags_out[3]);
+void sg_w3c_apply_before(uint64_t req_h);
+void sg_w3c_apply_after(uint64_t req_h, uint64_t resp_h);
+void sg_log_sink_push_internal(uint64_t sink_h, const uint8_t *data, int64_t len);
+void sg_trace_emit_json(uint64_t req_h, uint64_t resp_h, int64_t elapsed_us,
+                        uint64_t sink_h, bool emit_stderr);
 
 #endif /* SAGADA_INTERNAL_H */

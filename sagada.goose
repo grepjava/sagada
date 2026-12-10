@@ -27,4 +27,5 @@ import .webtransport;
 import .rufh;
 import .static_files;
 import .server;
+import .observability;
 import .testing;

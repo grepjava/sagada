@@ -276,6 +276,7 @@ enum {
 typedef struct {
     int64_t          method;
     int64_t          http_minor;
+    int64_t          proto_ver;
     bool             keep_alive;
     bool             is_chunked;
     bool             expect_continue;
@@ -350,6 +351,7 @@ uint64_t sagada_req_create(void) {
     if (!r) return 0;
     r->method         = SAGADA_METHOD_GET;
     r->http_minor     = 1;
+    r->proto_ver      = 1;
     r->keep_alive     = true;
     r->content_length = 0;
     return (uint64_t)(uintptr_t)r;
@@ -360,6 +362,7 @@ void sagada_req_reset(uint64_t req_h) {
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     r->method          = SAGADA_METHOD_GET;
     r->http_minor      = 1;
+    r->proto_ver       = 1;
     r->keep_alive      = true;
     r->is_chunked      = false;
     r->expect_continue = false;
@@ -782,6 +785,12 @@ int64_t sagada_req_method(uint64_t req_h) {
 int64_t sagada_req_http_minor(uint64_t req_h) {
     return req_h ? ((sg_request_t *)(uintptr_t)req_h)->http_minor : 1;
 }
+int64_t sagada_req_proto(uint64_t req_h) {
+    return req_h ? ((sg_request_t *)(uintptr_t)req_h)->proto_ver : 1;
+}
+void sagada_req_set_proto(uint64_t req_h, int64_t proto_ver) {
+    if (req_h) ((sg_request_t *)(uintptr_t)req_h)->proto_ver = proto_ver;
+}
 bool sagada_req_keep_alive(uint64_t req_h) {
     return req_h ? ((sg_request_t *)(uintptr_t)req_h)->keep_alive : false;
 }
@@ -841,6 +850,12 @@ void sg_req_get_path_raw(uint64_t req_h, const uint8_t **data_out, int64_t *len_
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     *data_out = r->path.data ? r->path.data : (const uint8_t *)"";
     *len_out  = r->path.len;
+}
+
+void sg_req_get_matched_path_raw(uint64_t req_h, const uint8_t **data_out, int64_t *len_out) {
+    sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    *data_out = r->matched_path.data ? r->matched_path.data : (const uint8_t *)"";
+    *len_out  = r->matched_path.len;
 }
 
 bool sg_req_get_header_raw(uint64_t req_h, const char *key,

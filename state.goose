@@ -38,6 +38,11 @@ extern fn sagada_metrics_on_sse_start(m_h: u64);
 extern fn sagada_metrics_on_timeout(m_h: u64);
 extern fn sagada_metrics_on_rate_limited(m_h: u64);
 extern fn sagada_metrics_on_body_limit(m_h: u64);
+extern fn sagada_metrics_on_request_proto(m_h: u64, proto_ver: i64, status: i64, bytes_in: i64, bytes_out: i64, duration_us: i64);
+extern fn sagada_metrics_observe_duration_us(m_h: u64, duration_us: i64);
+extern fn sagada_metrics_on_wt_session(m_h: u64);
+extern fn sagada_metrics_on_wt_datagram(m_h: u64, is_tx: bool);
+extern fn sagada_metrics_on_rufh_event(m_h: u64, kind: i64);
 
 extern fn sagada_metrics_total_requests(m_h: u64) -> i64;
 extern fn sagada_metrics_active_conns(m_h: u64) -> i64;
@@ -52,6 +57,19 @@ extern fn sagada_metrics_ws_upgrades(m_h: u64) -> i64;
 extern fn sagada_metrics_sse_streams(m_h: u64) -> i64;
 extern fn sagada_metrics_timeouts(m_h: u64) -> i64;
 extern fn sagada_metrics_rate_limited(m_h: u64) -> i64;
+extern fn sagada_metrics_body_limit(m_h: u64) -> i64;
+extern fn sagada_metrics_http1_requests(m_h: u64) -> i64;
+extern fn sagada_metrics_http2_requests(m_h: u64) -> i64;
+extern fn sagada_metrics_http3_requests(m_h: u64) -> i64;
+extern fn sagada_metrics_wt_sessions(m_h: u64) -> i64;
+extern fn sagada_metrics_wt_datagrams_in(m_h: u64) -> i64;
+extern fn sagada_metrics_wt_datagrams_out(m_h: u64) -> i64;
+extern fn sagada_metrics_rufh_created(m_h: u64) -> i64;
+extern fn sagada_metrics_rufh_completed(m_h: u64) -> i64;
+extern fn sagada_metrics_rufh_resumed(m_h: u64) -> i64;
+extern fn sagada_metrics_latency_count(m_h: u64) -> i64;
+extern fn sagada_metrics_latency_sum_us(m_h: u64) -> i64;
+extern fn sagada_metrics_latency_bucket(m_h: u64, idx: i64) -> i64;
 
 extern fn sagada_monotonic_ns() -> i64;
 extern fn sagada_next_request_id(out: u8[>..]&);
@@ -158,6 +176,18 @@ struct MetricsSnapshot {
     sse_streams: i64 = 0,
     timeouts: i64 = 0,
     rate_limited: i64 = 0,
+    body_limit: i64 = 0,
+    http1_requests: i64 = 0,
+    http2_requests: i64 = 0,
+    http3_requests: i64 = 0,
+    wt_sessions: i64 = 0,
+    wt_datagrams_in: i64 = 0,
+    wt_datagrams_out: i64 = 0,
+    rufh_created: i64 = 0,
+    rufh_completed: i64 = 0,
+    rufh_resumed: i64 = 0,
+    latency_count: i64 = 0,
+    latency_sum_us: i64 = 0,
 }
 
 fn metrics_new() -> ServerMetrics {
@@ -181,7 +211,19 @@ fn metrics_snapshot(m: ServerMetrics) -> MetricsSnapshot {
         bytes_out:      sagada_metrics_bytes_out(m.handle),
         ws_upgrades:    sagada_metrics_ws_upgrades(m.handle),
         sse_streams:    sagada_metrics_sse_streams(m.handle),
-        timeouts:       sagada_metrics_timeouts(m.handle),
-        rate_limited:   sagada_metrics_rate_limited(m.handle),
+        timeouts:         sagada_metrics_timeouts(m.handle),
+        rate_limited:     sagada_metrics_rate_limited(m.handle),
+        body_limit:       sagada_metrics_body_limit(m.handle),
+        http1_requests:   sagada_metrics_http1_requests(m.handle),
+        http2_requests:   sagada_metrics_http2_requests(m.handle),
+        http3_requests:   sagada_metrics_http3_requests(m.handle),
+        wt_sessions:      sagada_metrics_wt_sessions(m.handle),
+        wt_datagrams_in:  sagada_metrics_wt_datagrams_in(m.handle),
+        wt_datagrams_out: sagada_metrics_wt_datagrams_out(m.handle),
+        rufh_created:     sagada_metrics_rufh_created(m.handle),
+        rufh_completed:   sagada_metrics_rufh_completed(m.handle),
+        rufh_resumed:     sagada_metrics_rufh_resumed(m.handle),
+        latency_count:    sagada_metrics_latency_count(m.handle),
+        latency_sum_us:   sagada_metrics_latency_sum_us(m.handle),
     };
 }

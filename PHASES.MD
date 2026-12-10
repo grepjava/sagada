@@ -20,7 +20,7 @@ All async scheduling, TCP/UDP/Unix networking, buffered I/O, timers, cancellatio
 | **Phase 7** | Chunked Streaming Bodies, **RUFH Resumable Uploads** (`draft-ietf-httpbis-resumable-upload`), Compression (`gzip`/`deflate`), Signed & Encrypted Cookie Jar (HMAC-SHA256 / ChaCha20-Poly1305) & Unix Domain Socket Server | **Complete** | 11/11 suites (`test_rufh_uploads`: live wire `104` + `201`, disconnect/resume `HEAD`+`PATCH`, `409`/`413`/`415`/`DELETE`, atomic disk `.part`→`.done`, TTL sweep; `test_phase7_features`: live `ChunkStream`, `layer_compression` gzip/deflate, signed & AEAD CookieJar + key rotation, live `start_unix_server` keep-alive over `baguio::UnixListener`; `test/run_sanitizers.sh` strict C11 + UBSan across all 6 C engines) |
 | **Phase 8** | TLS 1.3 (ALPN `h2`/`http/1.1`, SNI, hot-reload) & HTTP/2 (RFC 9113 + HPACK RFC 7541) | **Complete** | 13/13 suites (`test_http2`: HPACK static/dynamic/Huffman, live `h2c` 5-stream mux + PING + RST_STREAM, 100B→512B `WINDOW_UPDATE` backpressure, HTTP/2 RUFH `104` interim + `201`/`HEAD`/`PATCH`; `test_tls`: TLS 1.3 + ALPN `http/1.1` & `h2` on same port, real CA verify, zero-downtime `tls_reload()`; `run_sanitizers.sh` strict C11 + UBSan across all 8 C engines + RFC 7541 App. C.4 vectors) |
 | **Phase 9** | **HTTP/3** (RFC 9114 + QUIC RFC 9000 + QPACK RFC 9204 over `baguio::UdpSocket`) & **WebTransport** (`draft-ietf-webtrans-http3` + RFC 9221/9297 datagrams) | **Complete** | 15/15 suites (`test_http3`: RFC 9001 A.1, QPACK static+dynamic+post-base+Huffman, `layer_alt_svc`, live UDP QUIC v1 TLS 1.3 handshake, 4-way H3 mux + Tower middleware, H3 RUFH `104` interim + `201`/`HEAD`/`PATCH`, simulated drop + PTO retx, live UDP Connection Migration; `test_webtransport`: Extended `CONNECT` accept/`403` reject, bi/uni streams, RFC 9297 datagram burst, `DRAIN`/`CLOSE` capsules; `examples/webtransport_server.goose`; `run_sanitizers.sh` strict C11 + UBSan across all 10 C engines) |
-| **Phase 10** | Production Observability (Prometheus `/metrics`, W3C `traceparent`, JSON logs) & cross-platform Linux/macOS/Windows CI | **Planned** | — |
+| **Phase 10** | Production Observability (Prometheus `/metrics`, W3C `traceparent`/`tracestate`, structured JSON logs) & cross-platform Linux/macOS/Windows CI | **Complete** | 16/16 suites (`test_observability`: live `/metrics` Prometheus 0.0.4 combining `ServerMetrics` + `baguio::Metrics`/`WorkerMetrics`/`PollHistogram`/RSS, W3C `traceparent`/`tracestate` propagation, `json::parse`-verified RFC 8259 JSON access logs & `AccessLogSink`; `examples/observability_server.goose`; `.github/workflows/ci.yml` Linux/macOS/Windows matrix; `run_sanitizers.sh` strict C11 + UBSan across all 11 C engines) |
 
 ---
 
@@ -38,7 +38,7 @@ Phase 0 (Package Scaffold, baguio Wiring & C11 Primitives)               [COMPLE
                                    │             CookieJar, Unix Sockets)
                                    │       └──► Phase 8 (TLS 1.3 & HTTP/2)           [COMPLETE]
                                    │               └──► Phase 9 (HTTP/3 & WebTransport) [COMPLETE]
-                                   │                       └──► Phase 10 (Observability & Cross-OS CI)
+                                   │                       └──► Phase 10 (Observability & Cross-OS CI) [COMPLETE]
 ```
 
 ---
@@ -261,10 +261,27 @@ Phase 0 (Package Scaffold, baguio Wiring & C11 Primitives)               [COMPLE
 
 ---
 
-## Phase 10: Observability & Cross-Platform CI — Planned
+## Phase 10: Observability & Cross-Platform CI — Complete
 
 **Parity Target:** Production telemetry export, distributed tracing, and verified multi-OS builds.
 
-- [ ] Built-in Prometheus `/metrics` handler exporting `ServerMetrics` (HTTP/1.1, HTTP/2, HTTP/3, WebSocket, SSE, WebTransport, RUFH counters) + `baguio::WorkerTelemetry` latency histograms.
-- [ ] W3C `traceparent` / `tracestate` propagation and structured JSON access logs in `TraceLayer`.
-- [ ] Automated CI matrix verifying Linux (`epoll`), macOS (`kqueue`), and Windows (`WSAPoll`), including full ASan + UBSan + TSan runs on sanitizer-enabled runners.
+### 10.1 Prometheus `/metrics` & `baguio` Runtime Telemetry ([`src/sagada_state.c`](src/sagada_state.c), [`state.goose`](state.goose), [`observability.goose`](observability.goose))
+- [x] Extended lock-free `ServerMetrics` with protocol-partitioned counters (`http/1.1`, `http/2`, `http/3`), WebTransport sessions & RFC 9297 datagrams (`in`/`out`), RUFH upload lifecycle counters (`created`, `completed`, `resumed`), and an 11-bucket cumulative request latency histogram (`sagada_http_request_duration_seconds`).
+- [x] Built-in Prometheus Text Exposition Format 0.0.4 `/metrics` handler (`prometheus_handler`, `prometheus_response`, `prometheus_response_with_runtime`, `metrics_render_prometheus`, `baguio_render_prometheus`, `attach_baguio_runtime`) exporting both `sagada_*` metrics and `baguio_*` runtime/worker telemetry (`baguio::Metrics`, per-worker `baguio::WorkerMetrics`, `baguio::PollHistogram` cumulative buckets + `p50`/`p95`/`p99`, and `baguio::process_rss_bytes`).
+
+### 10.2 W3C Trace Context & Structured JSON Access Logs ([`src/sagada_obs.c`](src/sagada_obs.c), [`src/sagada_router.c`](src/sagada_router.c), [`observability.goose`](observability.goose))
+- [x] W3C Trace Context Level 1 parser, generator, formatter, and `tracestate` upsert (`w3c_parse_traceparent`, `w3c_generate_traceparent`, `w3c_format_traceparent`, `w3c_tracestate_upsert`) with strict validation (version `00`..`fe`, rejecting `ff`, uppercase hex, all-zero `trace-id`/`parent-id`).
+- [x] Propagation & context extractors (`layer_trace_context`, `trace_id`, `span_id`, `parent_span_id`, `traceparent`, `tracestate`): preserves incoming `trace-id`, mints fresh CSPRNG 64-bit child `span-id`, and emits `traceparent`/`tracestate` on responses.
+- [x] Structured RFC 8259 JSON-escaped access logs (`layer_trace_json`, `layer_trace_json_with_sink`) with thread-safe ring-buffer `AccessLogSink`, emitting `ts_unix_ms`, `level` (`info`/`warn`/`error`), `proto` (`HTTP/1.1`/`HTTP/2`/`HTTP/3`), `method`, `path`, `matched_path`, `status`, `latency_us`, `req_bytes`, `resp_bytes`, `request_id`, `trace_id`, `span_id`, `parent_span_id`, `traceparent`, and `tracestate`.
+
+### 10.3 Cross-Platform CI Matrix ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`test/run_sanitizers.sh`](test/run_sanitizers.sh))
+- [x] Automated GitHub Actions CI workflow verifying:
+  - **Linux (`ubuntu-latest`, `epoll`)**: strict C11 + full **ASan + UBSan + TSan** (`REQUIRE_SANITIZERS=1`) + full 16-suite Goose test run against sibling `grepjava/baguio`.
+  - **macOS (`macos-latest`, `kqueue`)**: Homebrew OpenSSL 3 + strict C11 + ASan + UBSan.
+  - **Windows (`windows-latest`, `WSAPoll` / `SRWLOCK` / `BCrypt`)**: MSYS2 UCRT64 GCC + OpenSSL 3 strict C11 audit.
+
+### Verification
+- [x] [`test/test_observability.goose`](test/test_observability.goose) — PASS (W3C Trace Context validation, live HTTP/1.1 server + `baguio::Runtime` 16-task `PollHistogram`, live `/metrics` Prometheus 0.0.4 verification, RUFH upload counters, and stdlib `json::parse` verification of structured JSON access logs)
+- [x] [`examples/observability_server.goose`](examples/observability_server.goose) — PASS (runnable `/metrics` + W3C `traceparent` + structured JSON access log demo)
+- [x] [`test/run_tests.sh`](test/run_tests.sh) — **16/16** Goose test suites PASS
+- [x] [`test/run_sanitizers.sh`](test/run_sanitizers.sh) & [`test/c_audit.c`](test/c_audit.c) — Zero warnings under strict C11 + zero traps under UBSan across all **11** C11 engines
