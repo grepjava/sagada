@@ -78,16 +78,32 @@ fn rufh_count(store: RufhStore) -> i64 {
     return sagada_rufh_count(store.handle);
 }
 
-// Queue an HTTP/1.1 `104 Upload Resumption Supported` interim response directly on `ctx.writer`.
-// No-op when `ctx.stream` is invalid (e.g. in-memory TestClient).
+// Queue a `104 Upload Resumption Supported` interim response on either HTTP/2
+// (interim HEADERS frame without END_STREAM) or HTTP/1.1 (`ctx.writer`).
+// No-op for in-memory TestClient requests.
 fn rufh_queue_104(ctx: Context, location: const u8[:], store: RufhStore) {
+    var lim: u8[>..] = [];
+    sagada_rufh_format_limit(store.handle, lim);
+    if ctx.h2_conn != 0 && ctx.h2_stream_id > 0 {
+        var hdrs: u8[>..] = [];
+        hdrs.append("Location: ");
+        hdrs.append(location);
+        hdrs.append("\r\n");
+        if lim.len > 0 {
+            hdrs.append("Upload-Limit: ");
+            hdrs.append(lim[..]);
+            hdrs.append("\r\n");
+        }
+        sagada_h2_conn_send_interim(
+            ctx.h2_conn, ctx.h2_stream_id, STATUS_UPLOAD_RESUMPTION_SUPPORTED, hdrs[..]
+        );
+        return;
+    }
     if !baguio::is_valid(ctx.stream) { return; }
     var wire: u8[>..] = [];
     wire.append("HTTP/1.1 104 Upload Resumption Supported\r\nLocation: ");
     wire.append(location);
     wire.append("\r\n");
-    var lim: u8[>..] = [];
-    sagada_rufh_format_limit(store.handle, lim);
     if lim.len > 0 {
         wire.append("Upload-Limit: ");
         wire.append(lim[..]);

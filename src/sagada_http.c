@@ -1496,6 +1496,19 @@ bool sg_resp_get_header_raw(uint64_t resp_h, const char *key,
     return false;
 }
 
+bool sg_resp_get_header_at_raw(uint64_t resp_h, int64_t idx,
+                               const uint8_t **k_out, int64_t *klen_out,
+                               const uint8_t **v_out, int64_t *vlen_out) {
+    if (!resp_h) return false;
+    sg_response_t *res = (sg_response_t *)(uintptr_t)resp_h;
+    if (idx < 0 || idx >= res->headers.len) return false;
+    if (k_out)    *k_out    = res->headers.items[idx].key.data ? res->headers.items[idx].key.data : (const uint8_t *)"";
+    if (klen_out) *klen_out = res->headers.items[idx].key.len;
+    if (v_out)    *v_out    = res->headers.items[idx].val.data ? res->headers.items[idx].val.data : (const uint8_t *)"";
+    if (vlen_out) *vlen_out = res->headers.items[idx].val.len;
+    return true;
+}
+
 void sg_resp_get_body_raw(uint64_t resp_h, const uint8_t **data_out, int64_t *len_out) {
     if (!resp_h) { *data_out = (const uint8_t *)""; *len_out = 0; return; }
     sg_response_t *res = (sg_response_t *)(uintptr_t)resp_h;

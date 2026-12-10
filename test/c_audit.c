@@ -404,12 +404,302 @@ static void test_rufh_engine(void) {
     sagada_rufh_store_destroy(store);
 }
 
+
+static void test_hpack_and_h2_engine(void) {
+    struct audit_buf out = {0};
+    struct audit_buf out2 = {0};
+
+    /* 1. RFC 7541 Appendix C.4.1 / C.4.2 / C.4.3 exact Huffman + Dynamic Table vectors */
+    uint64_t hp_dec = sagada_hpack_create(4096);
+    assert(hp_dec != 0);
+
+    /* C.4.1: :method GET, :scheme http, :path /, :authority www.example.com */
+    static const uint8_t c41[] = {
+        0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2,
+        0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff
+    };
+    ab_reset(&out);
+    assert(sagada_hpack_decode_to_text(hp_dec, (sagada_bytes_t){ c41, (int64_t)sizeof(c41) }, &out));
+    assert(strstr((const char *)out.data, ":method: GET\n") != NULL);
+    assert(strstr((const char *)out.data, ":scheme: http\n") != NULL);
+    assert(strstr((const char *)out.data, ":path: /\n") != NULL);
+    assert(strstr((const char *)out.data, ":authority: www.example.com\n") != NULL);
+
+    /* C.4.2: reuses dynamic index 62 (:authority www.example.com) + cache-control: no-cache */
+    static const uint8_t c42[] = {
+        0x82, 0x86, 0x84, 0xbe, 0x58, 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf
+    };
+    ab_reset(&out);
+    assert(sagada_hpack_decode_to_text(hp_dec, (sagada_bytes_t){ c42, (int64_t)sizeof(c42) }, &out));
+    assert(strstr((const char *)out.data, ":authority: www.example.com\n") != NULL);
+    assert(strstr((const char *)out.data, "cache-control: no-cache\n") != NULL);
+
+    /* C.4.3: :method GET, :scheme https, :path /index.html, :authority (idx 63), custom-key: custom-value */
+    static const uint8_t c43[] = {
+        0x82, 0x87, 0x85, 0xbf, 0x40, 0x88, 0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xa9,
+        0x7d, 0x7f, 0x89, 0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xb8, 0xe8, 0xb4, 0xbf
+    };
+    ab_reset(&out);
+    assert(sagada_hpack_decode_to_text(hp_dec, (sagada_bytes_t){ c43, (int64_t)sizeof(c43) }, &out));
+    assert(strstr((const char *)out.data, ":path: /index.html\n") != NULL);
+    assert(strstr((const char *)out.data, ":authority: www.example.com\n") != NULL);
+    assert(strstr((const char *)out.data, "custom-key: custom-value\n") != NULL);
+    sagada_hpack_destroy(hp_dec);
+
+    /* 2. HPACK encode -> decode round-trip with dynamic table reuse */
+    uint64_t enc = sagada_hpack_create(4096);
+    uint64_t dec = sagada_hpack_create(4096);
+    ab_reset(&out);
+    sagada_hpack_encode_kv(enc, sb(":method"), sb("POST"), true, &out);
+    sagada_hpack_encode_kv(enc, sb(":path"), sb("/uploads/42"), true, &out);
+    sagada_hpack_encode_kv(enc, sb("x-custom-token"), sb("secret-val-123"), false, &out);
+    ab_reset(&out2);
+    assert(sagada_hpack_decode_to_text(dec, (sagada_bytes_t){ out.data, out.len }, &out2));
+    assert(strstr((const char *)out2.data, ":method: POST\n") != NULL);
+    assert(strstr((const char *)out2.data, ":path: /uploads/42\n") != NULL);
+    assert(strstr((const char *)out2.data, "x-custom-token: secret-val-123\n") != NULL);
+
+    /* 3. HTTP/2 Server Connection: preface, SETTINGS, PING, multiplexed streams, 104 interim, flow control */
+    uint64_t h2 = sagada_h2_conn_create(100, 16384, 65535);
+    assert(h2 != 0);
+    ab_reset(&out);
+    /* Drain server initial SETTINGS */
+    assert(sagada_h2_conn_drain_out(h2, &out) > 0);
+
+    /* Build client preface + SETTINGS(INITIAL_WINDOW_SIZE=64) + PING + Stream 1 GET + Stream 3 POST */
+    struct audit_buf wire = {0};
+    sagada_h2_client_preface(&wire);
+    /* SETTINGS_INITIAL_WINDOW_SIZE (0x0004) = 64 */
+    uint8_t set_pay[6] = { 0x00, 0x04, 0x00, 0x00, 0x00, 0x40 };
+    sagada_h2_client_encode_frame(SAGADA_H2_SETTINGS, 0, 0, (sagada_bytes_t){ set_pay, 6 }, &wire);
+    uint8_t ping_pay[8] = { 'S','A','G','A','D','A','H','2' };
+    sagada_h2_client_encode_frame(SAGADA_H2_PING, 0, 0, (sagada_bytes_t){ ping_pay, 8 }, &wire);
+
+    uint64_t cli_hp = sagada_hpack_create(4096);
+    sagada_h2_client_encode_request(cli_hp, 1, sb("GET"), sb("/big"), sb("localhost"), sb(""), sb(""), true, &wire);
+    sagada_h2_client_encode_request(cli_hp, 3, sb("POST"), sb("/uploads"), sb("localhost"),
+                                    sb("Upload-Complete: ?0\r\n"), sb("chunk1"), true, &wire);
+    /* Stream 5 opened then immediately cancelled via RST_STREAM */
+    sagada_h2_client_encode_request(cli_hp, 5, sb("POST"), sb("/abort"), sb("localhost"), sb(""), sb(""), false, &wire);
+    uint8_t rst_pay[4] = { 0, 0, 0, 8 }; /* CANCEL */
+    sagada_h2_client_encode_frame(SAGADA_H2_RST_STREAM, 0, 5, (sagada_bytes_t){ rst_pay, 4 }, &wire);
+
+    assert(sagada_h2_conn_feed(h2, (sagada_bytes_t){ wire.data, wire.len }) == 0);
+    assert(sagada_h2_conn_rst_count(h2) == 1);
+
+    /* Pop stream 1 and send a 200-byte response (exceeds peer's 64-byte initial window!) */
+    int64_t sid1 = 0;
+    uint64_t req1 = sagada_h2_conn_pop_ready_stream(h2, &sid1);
+    assert(req1 != 0 && sid1 == 1);
+    assert(sagada_req_method(req1) == SAGADA_METHOD_GET);
+    sagada_req_destroy(req1);
+
+    char big200[200];
+    memset(big200, 'Z', sizeof(big200));
+    uint64_t resp1 = sagada_resp_create(200);
+    sagada_resp_set_body(resp1, (sagada_bytes_t){ (const uint8_t *)big200, 200 });
+    sagada_h2_conn_send_response(h2, 1, resp1, false);
+    sagada_resp_destroy(resp1);
+
+    /* Pop stream 3, emit 104 Upload Resumption Supported interim HEADERS, then 201 final */
+    int64_t sid3 = 0;
+    uint64_t req3 = sagada_h2_conn_pop_ready_stream(h2, &sid3);
+    assert(req3 != 0 && sid3 == 3);
+    assert(sagada_req_method(req3) == SAGADA_METHOD_POST);
+    assert(sagada_req_body_len(req3) == 6);
+    sagada_req_destroy(req3);
+
+    sagada_h2_conn_send_interim(h2, 3, 104, sb("Location: /uploads/abc\r\n"));
+    uint64_t resp3 = sagada_resp_create(201);
+    sagada_resp_set_header(resp3, sb("Location"), sb("/uploads/abc"));
+    sagada_h2_conn_send_response(h2, 3, resp3, false);
+    sagada_resp_destroy(resp3);
+
+    /* Drain frames and parse them: expect SETTINGS ACK, PING ACK, stream 1 HEADERS + 64B DATA (no END_STREAM yet), stream 3 104 HEADERS + 201 HEADERS */
+    ab_reset(&out);
+    assert(sagada_h2_conn_drain_out(h2, &out) > 0);
+    int64_t off = 0;
+    int got_ping_ack = 0, s1_data_bytes = 0, s1_ended = 0, s3_hdr_frames = 0;
+    while (off < out.len) {
+        int64_t ft = 0, fl = 0, st = 0;
+        ab_reset(&out2);
+        int64_t consumed = sagada_h2_client_parse_frame((sagada_bytes_t){ out.data, out.len }, off, &ft, &fl, &st, &out2);
+        assert(consumed > 0);
+        off += consumed;
+        if (ft == SAGADA_H2_PING && (fl & SAGADA_H2_FLAG_ACK) && out2.len == 8 && memcmp(out2.data, ping_pay, 8) == 0) {
+            got_ping_ack = 1;
+        }
+        if (st == 1 && ft == SAGADA_H2_DATA) {
+            s1_data_bytes += (int)out2.len;
+            if (fl & SAGADA_H2_FLAG_END_STREAM) s1_ended = 1;
+        }
+        if (st == 3 && ft == SAGADA_H2_HEADERS) {
+            s3_hdr_frames++;
+        }
+    }
+    assert(got_ping_ack == 1);
+    assert(s1_data_bytes == 64 && s1_ended == 0);
+    assert(s3_hdr_frames == 2); /* 104 interim + 201 final! */
+
+    /* Feed WINDOW_UPDATE (+256) on stream 1 and conn 0 -> remaining 136 bytes + END_STREAM must flush! */
+    ab_reset(&wire);
+    uint8_t wu[4] = { 0x00, 0x00, 0x01, 0x00 }; /* 256 */
+    sagada_h2_client_encode_frame(SAGADA_H2_WINDOW_UPDATE, 0, 0, (sagada_bytes_t){ wu, 4 }, &wire);
+    sagada_h2_client_encode_frame(SAGADA_H2_WINDOW_UPDATE, 0, 1, (sagada_bytes_t){ wu, 4 }, &wire);
+    assert(sagada_h2_conn_feed(h2, (sagada_bytes_t){ wire.data, wire.len }) >= 0);
+
+    ab_reset(&out);
+    assert(sagada_h2_conn_drain_out(h2, &out) > 0);
+    off = 0;
+    while (off < out.len) {
+        int64_t ft = 0, fl = 0, st = 0;
+        ab_reset(&out2);
+        int64_t consumed = sagada_h2_client_parse_frame((sagada_bytes_t){ out.data, out.len }, off, &ft, &fl, &st, &out2);
+        assert(consumed > 0);
+        off += consumed;
+        if (st == 1 && ft == SAGADA_H2_DATA) {
+            s1_data_bytes += (int)out2.len;
+            if (fl & SAGADA_H2_FLAG_END_STREAM) s1_ended = 1;
+        }
+    }
+    assert(s1_data_bytes == 200 && s1_ended == 1);
+
+    /* Send graceful GOAWAY & verify frame + REFUSED_STREAM for subsequent stream 7 */
+    sagada_h2_conn_send_goaway(h2, 0, sb("shutdown"));
+    ab_reset(&out);
+    assert(sagada_h2_conn_drain_out(h2, &out) > 0);
+    {
+        int64_t ft = 0, fl = 0, st = 0;
+        ab_reset(&out2);
+        assert(sagada_h2_client_parse_frame((sagada_bytes_t){ out.data, out.len }, 0, &ft, &fl, &st, &out2) > 0);
+        assert(ft == SAGADA_H2_GOAWAY && st == 0 && out2.len == 16);
+        assert(memcmp(out2.data + 8, "shutdown", 8) == 0);
+    }
+    ab_reset(&wire);
+    sagada_h2_client_encode_request(cli_hp, 7, sb("GET"), sb("/late"), sb("localhost"), sb(""), sb(""), true, &wire);
+    assert(sagada_h2_conn_feed(h2, (sagada_bytes_t){ wire.data, wire.len }) == 0);
+    ab_reset(&out);
+    assert(sagada_h2_conn_drain_out(h2, &out) > 0);
+    {
+        int64_t ft = 0, fl = 0, st = 0;
+        ab_reset(&out2);
+        assert(sagada_h2_client_parse_frame((sagada_bytes_t){ out.data, out.len }, 0, &ft, &fl, &st, &out2) > 0);
+        assert(ft == SAGADA_H2_RST_STREAM && st == 7);
+    }
+
+    sagada_h2_conn_destroy(h2);
+    sagada_hpack_destroy(cli_hp);
+    sagada_hpack_destroy(enc);
+    sagada_hpack_destroy(dec);
+    ab_free(&wire);
+    ab_free(&out);
+    ab_free(&out2);
+}
+
+static void tls_pump_pair(uint64_t cli, uint64_t srv) {
+    struct audit_buf buf = {0};
+    for (int round = 0; round < 32; round++) {
+        int64_t cr = sagada_tls_handshake(cli);
+        ab_reset(&buf);
+        if (sagada_tls_drain_encrypted(cli, &buf) > 0) {
+            sagada_tls_feed_encrypted(srv, (sagada_bytes_t){ buf.data, buf.len });
+        }
+        int64_t sr = sagada_tls_handshake(srv);
+        ab_reset(&buf);
+        if (sagada_tls_drain_encrypted(srv, &buf) > 0) {
+            sagada_tls_feed_encrypted(cli, (sagada_bytes_t){ buf.data, buf.len });
+        }
+        assert(cr >= 0 && sr >= 0);
+        if (cr == 1 && sr == 1) break;
+    }
+    ab_free(&buf);
+}
+
+static void test_tls_engine(void) {
+    struct audit_buf cert = {0}, key = {0};
+    assert(sagada_tls_generate_self_signed(sb("sagada.test"), &cert, &key));
+    assert(cert.len > 100 && strstr((const char *)cert.data, "BEGIN CERTIFICATE") != NULL);
+    assert(key.len > 100 && strstr((const char *)key.data, "BEGIN PRIVATE KEY") != NULL);
+
+    uint64_t sctx = sagada_tls_ctx_create_server(
+        (sagada_bytes_t){ cert.data, cert.len },
+        (sagada_bytes_t){ key.data, key.len },
+        sb("h2,http/1.1"), true
+    );
+    assert(sctx != 0);
+
+    uint64_t cctx = sagada_tls_ctx_create_client(
+        sb("h2"), (sagada_bytes_t){ cert.data, cert.len }, false
+    );
+    assert(cctx != 0);
+
+    uint64_t srv = sagada_tls_conn_create_server(sctx);
+    uint64_t cli = sagada_tls_conn_create_client(cctx, sb("sagada.test"));
+    assert(srv != 0 && cli != 0);
+
+    tls_pump_pair(cli, srv);
+    assert(sagada_tls_handshake(cli) == 1);
+    assert(sagada_tls_handshake(srv) == 1);
+
+    struct audit_buf info = {0};
+    sagada_tls_version(cli, &info);
+    assert(strcmp((const char *)info.data, "TLSv1.3") == 0);
+    ab_reset(&info);
+    sagada_tls_alpn(srv, &info);
+    assert(strcmp((const char *)info.data, "h2") == 0);
+    ab_reset(&info);
+    sagada_tls_sni(srv, &info);
+    assert(strcmp((const char *)info.data, "sagada.test") == 0);
+
+    /* Exchange encrypted app data */
+    assert(sagada_tls_write_plain(cli, sb("hello tls 1.3!")) == 14);
+    ab_reset(&info);
+    assert(sagada_tls_drain_encrypted(cli, &info) > 0);
+    sagada_tls_feed_encrypted(srv, (sagada_bytes_t){ info.data, info.len });
+    ab_reset(&info);
+    assert(sagada_tls_read_plain(srv, 1024, &info) == 14);
+    assert(memcmp(info.data, "hello tls 1.3!", 14) == 0);
+
+    sagada_tls_shutdown(cli);
+    sagada_tls_conn_destroy(cli);
+    sagada_tls_conn_destroy(srv);
+
+    /* Hot-reload cert/key and verify new connection against new CA */
+    struct audit_buf cert2 = {0}, key2 = {0};
+    assert(sagada_tls_generate_self_signed(sb("reloaded.test"), &cert2, &key2));
+    assert(sagada_tls_ctx_reload(sctx, (sagada_bytes_t){ cert2.data, cert2.len },
+                                 (sagada_bytes_t){ key2.data, key2.len }));
+
+    uint64_t cctx2 = sagada_tls_ctx_create_client(
+        sb("http/1.1"), (sagada_bytes_t){ cert2.data, cert2.len }, false
+    );
+    assert(cctx2 != 0);
+    uint64_t srv2 = sagada_tls_conn_create_server(sctx);
+    uint64_t cli2 = sagada_tls_conn_create_client(cctx2, sb("reloaded.test"));
+    tls_pump_pair(cli2, srv2);
+    assert(sagada_tls_handshake(cli2) == 1 && sagada_tls_handshake(srv2) == 1);
+    ab_reset(&info);
+    sagada_tls_alpn(cli2, &info);
+    assert(strcmp((const char *)info.data, "http/1.1") == 0);
+
+    sagada_tls_conn_destroy(cli2);
+    sagada_tls_conn_destroy(srv2);
+    sagada_tls_ctx_destroy(cctx2);
+    sagada_tls_ctx_destroy(cctx);
+    sagada_tls_ctx_destroy(sctx);
+    ab_free(&cert); ab_free(&key);
+    ab_free(&cert2); ab_free(&key2);
+    ab_free(&info);
+}
+
 int main(void) {
     test_http_engine();
     test_ws_engine();
     test_concurrent_router_and_state();
     test_crypto_gzip_engine();
     test_rufh_engine();
+    test_hpack_and_h2_engine();
+    test_tls_engine();
     printf("c_audit: ALL C11 ENGINE & CONCURRENCY CHECKS PASSED!\n");
     return 0;
 }

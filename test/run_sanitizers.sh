@@ -25,6 +25,8 @@ C_SRCS=(
     src/sagada_ws.c
     src/sagada_crypto_gzip.c
     src/sagada_rufh.c
+    src/sagada_tls.c
+    src/sagada_h2.c
     test/c_audit.c
 )
 
@@ -32,21 +34,21 @@ echo "=== 1. Strict C11 Warning & Hardening Audit (-Wall -Wextra -Werror -Wpedan
 "$CC" -std=c11 -O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong \
     -Wall -Wextra -Werror -Wpedantic -Wshadow -Wstrict-prototypes -Wformat=2 \
     -I"$TMP_DIR" -Iinclude -Isrc \
-    "${C_SRCS[@]}" -lpthread -o "$TMP_DIR/audit_strict"
+    "${C_SRCS[@]}" -lpthread -lssl -lcrypto -o "$TMP_DIR/audit_strict"
 "$TMP_DIR/audit_strict"
 
 echo "=== 2. UndefinedBehaviorSanitizer (Trap-on-Error, zero external runtime) ==="
 "$CC" -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror \
     -fsanitize=undefined -fsanitize-undefined-trap-on-error \
     -I"$TMP_DIR" -Iinclude -Isrc \
-    "${C_SRCS[@]}" -lpthread -o "$TMP_DIR/audit_ubsan_trap"
+    "${C_SRCS[@]}" -lpthread -lssl -lcrypto -o "$TMP_DIR/audit_ubsan_trap"
 "$TMP_DIR/audit_ubsan_trap"
 
 echo "=== 3. AddressSanitizer + UBSan (if libasan/libubsan installed) ==="
 if "$CC" -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror \
     -fsanitize=address,undefined \
     -I"$TMP_DIR" -Iinclude -Isrc \
-    "${C_SRCS[@]}" -lpthread -o "$TMP_DIR/audit_asan" 2>/dev/null; then
+    "${C_SRCS[@]}" -lpthread -lssl -lcrypto -o "$TMP_DIR/audit_asan" 2>/dev/null; then
     ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" \
     UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
         "$TMP_DIR/audit_asan"
@@ -58,7 +60,7 @@ echo "=== 4. ThreadSanitizer (if libtsan installed) ==="
 if "$CC" -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror \
     -fsanitize=thread \
     -I"$TMP_DIR" -Iinclude -Isrc \
-    "${C_SRCS[@]}" -lpthread -o "$TMP_DIR/audit_tsan" 2>/dev/null; then
+    "${C_SRCS[@]}" -lpthread -lssl -lcrypto -o "$TMP_DIR/audit_tsan" 2>/dev/null; then
     TSAN_OPTIONS="halt_on_error=1" "$TMP_DIR/audit_tsan"
 else
     echo "Skipping TSan (libtsan not installed on this toolchain)"

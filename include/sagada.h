@@ -78,6 +78,25 @@ typedef struct {
 #define SAGADA_WS_ERROR      -1
 #define SAGADA_WS_EOF        -2
 
+/* HTTP/2 frame types (RFC 9113 Section 6) */
+#define SAGADA_H2_DATA          0
+#define SAGADA_H2_HEADERS       1
+#define SAGADA_H2_PRIORITY      2
+#define SAGADA_H2_RST_STREAM    3
+#define SAGADA_H2_SETTINGS      4
+#define SAGADA_H2_PUSH_PROMISE  5
+#define SAGADA_H2_PING          6
+#define SAGADA_H2_GOAWAY        7
+#define SAGADA_H2_WINDOW_UPDATE 8
+#define SAGADA_H2_CONTINUATION  9
+
+/* HTTP/2 frame flags */
+#define SAGADA_H2_FLAG_END_STREAM  0x01
+#define SAGADA_H2_FLAG_ACK         0x01
+#define SAGADA_H2_FLAG_END_HEADERS 0x04
+#define SAGADA_H2_FLAG_PADDED      0x08
+#define SAGADA_H2_FLAG_PRIORITY    0x20
+
 /* ==========================================================================
  * HTTP Request API (src/sagada_http.c)
  * ========================================================================== */
@@ -416,6 +435,72 @@ int64_t  sagada_rufh_sweep_expired(uint64_t store_h);
 int64_t  sagada_rufh_count(uint64_t store_h);
 int64_t  sagada_rufh_parse_complete(sagada_bytes_t hdr_val);
 void     sagada_rufh_format_limit(uint64_t store_h, gs_rref out);
+
+/* ==========================================================================
+ * TLS 1.3 / ALPN / SNI Non-Blocking Engine (src/sagada_tls.c)
+ * ========================================================================== */
+
+uint64_t sagada_tls_ctx_create_server(sagada_bytes_t cert_pem, sagada_bytes_t key_pem,
+                                      sagada_bytes_t alpn_csv, bool tls13_only);
+bool     sagada_tls_ctx_reload(uint64_t ctx_h, sagada_bytes_t cert_pem, sagada_bytes_t key_pem);
+uint64_t sagada_tls_ctx_create_client(sagada_bytes_t alpn_csv, sagada_bytes_t ca_pem,
+                                      bool insecure_skip_verify);
+void     sagada_tls_ctx_destroy(uint64_t ctx_h);
+bool     sagada_tls_generate_self_signed(sagada_bytes_t cn, gs_rref cert_pem_out, gs_rref key_pem_out);
+
+uint64_t sagada_tls_conn_create_server(uint64_t ctx_h);
+uint64_t sagada_tls_conn_create_client(uint64_t ctx_h, sagada_bytes_t sni);
+void     sagada_tls_conn_destroy(uint64_t conn_h);
+int64_t  sagada_tls_feed_encrypted(uint64_t conn_h, sagada_bytes_t data);
+int64_t  sagada_tls_drain_encrypted(uint64_t conn_h, gs_rref out);
+int64_t  sagada_tls_handshake(uint64_t conn_h);
+void     sagada_tls_alpn(uint64_t conn_h, gs_rref out);
+void     sagada_tls_sni(uint64_t conn_h, gs_rref out);
+void     sagada_tls_version(uint64_t conn_h, gs_rref out);
+int64_t  sagada_tls_read_plain(uint64_t conn_h, int64_t max_bytes, gs_rref out);
+int64_t  sagada_tls_write_plain(uint64_t conn_h, sagada_bytes_t data);
+void     sagada_tls_shutdown(uint64_t conn_h);
+void     sagada_tls_rx_append(uint64_t conn_h, sagada_bytes_t data);
+int64_t  sagada_tls_rx_len(uint64_t conn_h);
+void     sagada_tls_rx_peek(uint64_t conn_h, gs_rref out);
+void     sagada_tls_rx_consume(uint64_t conn_h, int64_t n);
+
+/* ==========================================================================
+ * HTTP/2 (RFC 9113) & HPACK (RFC 7541) Engine (src/sagada_h2.c)
+ * ========================================================================== */
+
+uint64_t sagada_hpack_create(int64_t max_table_bytes);
+void     sagada_hpack_destroy(uint64_t hp_h);
+void     sagada_hpack_encode_kv(uint64_t hp_h, sagada_bytes_t key, sagada_bytes_t val,
+                                bool allow_index, gs_rref out);
+bool     sagada_hpack_decode_to_text(uint64_t hp_h, sagada_bytes_t block, gs_rref out);
+
+uint64_t sagada_h2_conn_create(int64_t max_concurrent_streams,
+                               int64_t max_frame_size,
+                               int64_t initial_window_size);
+void     sagada_h2_conn_destroy(uint64_t h2_h);
+int64_t  sagada_h2_conn_feed(uint64_t h2_h, sagada_bytes_t data);
+uint64_t sagada_h2_conn_pop_ready_stream(uint64_t h2_h, int64_t *stream_id_out);
+void     sagada_h2_conn_send_interim(uint64_t h2_h, int64_t stream_id, int64_t status_code,
+                                     sagada_bytes_t extra_headers_crlf);
+void     sagada_h2_conn_send_response(uint64_t h2_h, int64_t stream_id, uint64_t resp_h, bool head_only);
+void     sagada_h2_conn_send_goaway(uint64_t h2_h, int64_t error_code, sagada_bytes_t debug_msg);
+int64_t  sagada_h2_conn_drain_out(uint64_t h2_h, gs_rref out);
+bool     sagada_h2_conn_is_closed(uint64_t h2_h);
+int64_t  sagada_h2_conn_active_streams(uint64_t h2_h);
+bool     sagada_h2_conn_goaway_received(uint64_t h2_h);
+int64_t  sagada_h2_conn_rst_count(uint64_t h2_h);
+
+void     sagada_h2_client_preface(gs_rref out);
+void     sagada_h2_client_encode_frame(int64_t frame_type, int64_t flags, int64_t stream_id,
+                                       sagada_bytes_t payload, gs_rref out);
+void     sagada_h2_client_encode_request(uint64_t hpack_h, int64_t stream_id,
+                                         sagada_bytes_t method, sagada_bytes_t path,
+                                         sagada_bytes_t authority, sagada_bytes_t extra_headers_crlf,
+                                         sagada_bytes_t body, bool end_stream, gs_rref out);
+int64_t  sagada_h2_client_parse_frame(sagada_bytes_t buf, int64_t offset,
+                                      int64_t *type_out, int64_t *flags_out,
+                                      int64_t *stream_id_out, gs_rref payload_out);
 
 #ifdef __cplusplus
 }

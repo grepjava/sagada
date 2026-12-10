@@ -110,6 +110,9 @@ struct Context {
     reader: baguio::BufReader,
     writer: baguio::BufWriter,
     cancel: baguio::CancellationToken,
+    // HTTP/2 stream metadata (populated on h2 / h2c connections for 1xx interim frames like RUFH 104).
+    h2_conn: u64 = 0,
+    h2_stream_id: i64 = 0,
 }
 
 // ============================================================================

@@ -18,7 +18,7 @@ All async scheduling, TCP/UDP/Unix networking, buffered I/O, timers, cancellatio
 | **Phase 5** | Real-Time Streaming: RFC 6455 WebSockets & Server-Sent Events (SSE) | **Complete** | 7/7 suites (`test_websocket`: RFC 6455 §4.2.2 test vector, 101 upgrade, masked Text/Binary echo, fragmented continuation reassembly, Ping/Pong, Close handshake; `examples/websocket_chat.goose`) |
 | **Phase 6** | Static File Serving (`ServeDir`/`ServeFile`), ETag/304, Range/206/416, async `baguio::fs`, TestClient, Sanitizer Audit & Benchmarks | **Complete** | 9/9 suites (`test_static_files`: sync + live async `baguio::fs_read`; `test_bench_soak`: 3,200 reqs in 16–23 ms; 4/4 examples; **258k–363k req/s** plaintext & **289k–322k req/s** JSON+layers on 4 workers) |
 | **Phase 7** | Chunked Streaming Bodies, **RUFH Resumable Uploads** (`draft-ietf-httpbis-resumable-upload`), Compression (`gzip`/`deflate`), Signed & Encrypted Cookie Jar (HMAC-SHA256 / ChaCha20-Poly1305) & Unix Domain Socket Server | **Complete** | 11/11 suites (`test_rufh_uploads`: live wire `104` + `201`, disconnect/resume `HEAD`+`PATCH`, `409`/`413`/`415`/`DELETE`, atomic disk `.part`→`.done`, TTL sweep; `test_phase7_features`: live `ChunkStream`, `layer_compression` gzip/deflate, signed & AEAD CookieJar + key rotation, live `start_unix_server` keep-alive over `baguio::UnixListener`; `test/run_sanitizers.sh` strict C11 + UBSan across all 6 C engines) |
-| **Phase 8** | TLS 1.3 & HTTP/2 (HPACK + stream multiplexing) | **Planned** | — |
+| **Phase 8** | TLS 1.3 (ALPN `h2`/`http/1.1`, SNI, hot-reload) & HTTP/2 (RFC 9113 + HPACK RFC 7541) | **Complete** | 13/13 suites (`test_http2`: HPACK static/dynamic/Huffman, live `h2c` 5-stream mux + PING + RST_STREAM, 100B→512B `WINDOW_UPDATE` backpressure, HTTP/2 RUFH `104` interim + `201`/`HEAD`/`PATCH`; `test_tls`: TLS 1.3 + ALPN `http/1.1` & `h2` on same port, real CA verify, zero-downtime `tls_reload()`; `run_sanitizers.sh` strict C11 + UBSan across all 8 C engines + RFC 7541 App. C.4 vectors) |
 | **Phase 9** | **HTTP/3** (RFC 9114 + QUIC RFC 9000 + QPACK RFC 9204 over `baguio::UdpSocket`) & **WebTransport** (`draft-ietf-webtrans-http3` + RFC 9221/9297 datagrams) | **Planned** | — |
 | **Phase 10** | Production Observability (Prometheus `/metrics`, W3C `traceparent`, JSON logs) & cross-platform Linux/macOS/Windows CI | **Planned** | — |
 
@@ -207,14 +207,28 @@ Phase 0 (Package Scaffold, baguio Wiring & C11 Primitives)               [COMPLE
 
 ---
 
-## Phase 8: TLS 1.3 & HTTP/2 — Planned
+## Phase 8: TLS 1.3 & HTTP/2 — Complete
 
 **Parity Target:** `axum-server` TLS 1.3 (ALPN `h2`, `http/1.1`) and `hyper` HTTP/2 stream multiplexing (RFC 9113 + HPACK RFC 7541).
 
-- [ ] Non-blocking TLS 1.3 transport wrapper (`tls.goose` / `src/sagada_tls.c`) driven over `baguio::TcpStream` with SNI, ALPN negotiation (`h2`, `http/1.1`), and zero-downtime certificate reload.
-- [ ] HTTP/2 connection & frame codec (`DATA`, `HEADERS`, `PRIORITY`, `RST_STREAM`, `SETTINGS`, `PING`, `GOAWAY`, `WINDOW_UPDATE`, `CONTINUATION`) with HPACK static/dynamic table compression and per-stream/connection flow-control windows.
-- [ ] Per-stream dispatch into the exact same `sagada::Router`, onion middleware stack, sync/async handlers, SSE, and RUFH resumable uploads (including `104` interim `HEADERS` frames).
-- [ ] Verification suite (`test/test_http2.goose`) covering multiplexed concurrent streams, HPACK round-trips, flow-control backpressure, `RST_STREAM`, `GOAWAY` graceful drain, and RUFH over HTTP/2.
+### 8.1 Non-Blocking TLS 1.3, ALPN & SNI ([`src/sagada_tls.c`](src/sagada_tls.c), [`tls.goose`](tls.goose))
+- [x] Memory-BIO (`BIO_s_mem`) OpenSSL TLS 1.3/1.2 engine keeping 100% of socket I/O on `baguio::TcpStream` + `baguio::CoroRuntime` (`TlsConfig`, `TlsConn`, `tls_server_new`, `tls_server_new_tls13`, `tls_client_new`, `tls_handshake`, `tls_alpn`, `tls_sni`, `tls_version`, `tls_read_plain`, `tls_write_plain`, `tls_shutdown`).
+- [x] Rwlock-protected zero-downtime certificate & private-key hot-reload (`tls_reload`) and in-memory ECDSA P-256 self-signed certificate generation (`tls_generate_self_signed`).
+
+### 8.2 HTTP/2 (RFC 9113) & HPACK (RFC 7541) ([`src/sagada_h2.c`](src/sagada_h2.c), [`http2.goose`](http2.goose))
+- [x] Complete zero-dependency C11 HPACK codec: 61-entry RFC 7541 Appendix A Static Table, FIFO Dynamic Table with 32-byte overhead & eviction/size updates, prefix integer codec, and full RFC 7541 Appendix B Huffman encoder + binary-trie decoder (verified against RFC 7541 Appendix C.4.1–C.4.3 exact hex vectors).
+- [x] Full RFC 9113 multiplexed HTTP/2 framing & flow-control engine (`DATA`, `HEADERS`, `PRIORITY`, `RST_STREAM`, `SETTINGS`, `PING`, `GOAWAY`, `WINDOW_UPDATE`, `CONTINUATION`) with per-stream & connection send/receive windows, backpressure buffering flushed automatically on `WINDOW_UPDATE`, graceful `GOAWAY` (`REFUSED_STREAM` for subsequent streams), and `1xx` interim `HEADERS` support (`sagada_h2_conn_send_interim`).
+
+### 8.3 Unified Multi-Protocol Servers ([`server.goose`](server.goose), [`rufh.goose`](rufh.goose))
+- [x] **Cleartext HTTP/2 (`h2c`)**: `start_h2c_server`, `serve_h2c_with_shutdown`, `run_h2c_worker`, `run_h2c_worker_with_mw`.
+- [x] **Single-Port TLS 1.3 + ALPN Auto-Negotiation**: `start_tls_server`, `serve_tls_with_shutdown`, `run_tls_worker`, `run_tls_worker_with_mw` — automatically routes ALPN `"h2"` connections to the multiplexed HTTP/2 engine and ALPN `"http/1.1"` connections to the full keep-alive HTTP/1.1 engine on the same listener port.
+- [x] Transparent dispatch through `sagada::Router`, Tower-style onion middleware layers, extractors, `ServerMetrics`, and **RUFH resumable uploads** (emitting live HTTP/2 `104 Upload Resumption Supported` interim `HEADERS` frames via `rufh_queue_104`).
+
+### Verification
+- [x] [`test/test_http2.goose`](test/test_http2.goose) — PASS (HPACK round-trip, live `h2c` 5-stream multiplexing + `PING ACK` + `RST_STREAM` + Tower middleware, 100B→512B `WINDOW_UPDATE` flow-control backpressure, live HTTP/2 RUFH upload with `104` interim `HEADERS` + `201` + `HEAD` + `PATCH`)
+- [x] [`test/test_tls.goose`](test/test_tls.goose) — PASS (in-memory ECDSA P-256 cert gen, live TLS 1.3 + ALPN `"http/1.1"` keep-alive & ALPN `"h2"` multiplexed HTTP/2 on the same port with real CA verification, zero-downtime `tls_reload()` verified against new CA cert)
+- [x] [`test/run_tests.sh`](test/run_tests.sh) — **13/13** Goose test suites PASS
+- [x] [`test/run_sanitizers.sh`](test/run_sanitizers.sh) & [`test/c_audit.c`](test/c_audit.c) — Zero warnings under strict C11 + zero traps under UBSan across all **8** C11 engines (including RFC 7541 Appendix C.4 Huffman vectors, HTTP/2 flow control & GOAWAY, and TLS 1.3 handshake + hot-reload)
 
 ---
 

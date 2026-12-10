@@ -268,6 +268,9 @@ void sg_resp_get_body_raw(uint64_t resp_h, const uint8_t **data_out, int64_t *le
 void sg_resp_set_body_internal(uint64_t resp_h, const uint8_t *data, int64_t len);
 bool sg_resp_get_header_raw(uint64_t resp_h, const char *key,
                             const uint8_t **val_out, int64_t *len_out);
+bool sg_resp_get_header_at_raw(uint64_t resp_h, int64_t idx,
+                               const uint8_t **k_out, int64_t *klen_out,
+                               const uint8_t **v_out, int64_t *vlen_out);
 void sg_random_bytes(uint8_t *out, size_t n);
 void sg_deflate_compress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out);
 void sg_gzip_compress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out);

@@ -201,6 +201,8 @@ fn conn_make_context(c: ConnState) -> Context {
         reader: c.reader,
         writer: c.writer,
         cancel: c.cancel,
+        h2_conn: 0,
+        h2_stream_id: 0,
     };
 }
 
@@ -1135,6 +1137,788 @@ fn serve_unix_with_shutdown<W>(router: Router, path: const u8[:], cfg: ServerCon
 fn serve_async_unix_with_shutdown<C, W>(router: Router, path: const u8[:], cfg: ServerConfig,
                                         shutdown_tok: baguio::CancellationToken) {
     let srv, tids = start_async_unix_server<C>(router, path, cfg, shutdown_tok, W);
+    baguio::wait_cancelled_blocking(srv.cancel);
+    stop_server(srv, tids[..]);
+}
+
+
+// ============================================================================
+// HTTP/2 Prior-Knowledge Server (`h2c` over `baguio::TcpListener`)
+// ============================================================================
+
+struct H2cConnState {
+    crt: baguio::CoroRuntime,
+    stream: baguio::IoReg,
+    writer: baguio::BufWriter,
+    router: Router,
+    cfg: ServerConfig,
+    cancel: baguio::CancellationToken,
+    tracker: baguio::TaskTracker,
+    metrics: ServerMetrics,
+    h2: H2Conn,
+    peer_port: i64 = 0,
+    goaway_sent: bool = false,
+    done: bool = false,
+}
+
+fn h2c_conn_new(crt: baguio::CoroRuntime, s: baguio::TcpStream, router: Router,
+                cfg: ServerConfig, cancel: baguio::CancellationToken,
+                tracker: baguio::TaskTracker, metrics: ServerMetrics) -> H2cConnState {
+    let io = baguio::as_io(s);
+    let _ = baguio::set_nodelay(s, true);
+    let peer_port = baguio::peer_port(s);
+    let w = baguio::buf_writer_new(io, 32768);
+    let h2 = h2_conn_new(100, 16384, 65535);
+    if metrics.handle != 0 { sagada_metrics_on_conn_open(metrics.handle); }
+    if tracker.handle != 0 { baguio::tracker_enter(tracker); }
+    return H2cConnState {
+        crt: crt,
+        stream: io,
+        writer: w,
+        router: router,
+        cfg: cfg,
+        cancel: cancel,
+        tracker: tracker,
+        metrics: metrics,
+        h2: h2,
+        peer_port: peer_port,
+        goaway_sent: false,
+        done: false,
+    };
+}
+
+fn h2c_conn_cleanup(c: H2cConnState&) {
+    if c.done { return; }
+    c.done = true;
+    h2_conn_destroy(c.h2);
+    c.h2 = H2Conn { handle: 0 };
+    if c.writer.handle != 0 {
+        baguio::buf_writer_destroy(c.writer);
+        c.writer = baguio::BufWriter { io: baguio::IoReg { drv: 0, id: 0 }, handle: 0 };
+    }
+    if baguio::is_valid(c.stream) {
+        baguio::close(c.stream);
+        c.stream = baguio::IoReg { drv: 0, id: 0 };
+    }
+    if c.metrics.handle != 0 {
+        sagada_metrics_on_conn_close(c.metrics.handle);
+        c.metrics = ServerMetrics { handle: 0 };
+    }
+    if c.tracker.handle != 0 {
+        baguio::tracker_exit(c.tracker);
+        c.tracker = baguio::TaskTracker { handle: 0 };
+    }
+}
+
+fn h2c_drain_and_flush(c: H2cConnState&) -> i64 {
+    let out = h2_conn_drain_out(c.h2);
+    if out.len > 0 {
+        let _ = baguio::buf_writer_write(c.writer, out[..]);
+    }
+    if baguio::buf_writer_pending(c.writer) > 0 {
+        return baguio::buf_writer_try_flush(c.writer);
+    }
+    return 0;
+}
+
+fn h2c_dispatch_ready<H, M>(c: H2cConnState&) {
+    loop {
+        let req, sid = h2_conn_pop_ready_stream(c.h2);
+        if req.handle == 0 { break; }
+        sagada_req_set_peer_port(req.handle, c.peer_port);
+        let bytes_in = sagada_req_body_len(req.handle);
+        let ctx = Context {
+            req: req,
+            router: c.router,
+            state: router_state(c.router),
+            metrics: c.metrics,
+            handler_id: 0,
+            route_id: 0,
+            crt: c.crt,
+            stream: c.stream,
+            reader: baguio::BufReader { io: baguio::IoReg { drv: 0, id: 0 }, handle: 0 },
+            writer: c.writer,
+            cancel: c.cancel,
+            h2_conn: c.h2.handle,
+            h2_stream_id: sid,
+        };
+        let res = dispatch_sync(ctx, H, M);
+        let status_code = sagada_resp_status(res.handle);
+        let bytes_out   = sagada_resp_body_len(res.handle);
+        let is_head     = sagada_req_method(req.handle) == METHOD_HEAD;
+        sagada_h2_conn_send_response(c.h2.handle, sid, res.handle, is_head);
+        if c.metrics.handle != 0 {
+            sagada_metrics_on_request(c.metrics.handle, status_code, bytes_in, bytes_out);
+        }
+        response_destroy(res);
+        sagada_req_destroy(req.handle);
+    }
+}
+
+enum H2cTask {
+    Accept { s: AcceptState },
+    Conn   { c: H2cConnState },
+}
+
+fn step_h2c_task<H, M>(frame: H2cTask&, ev: baguio::Event) -> baguio::PollStep {
+    match frame {
+        Accept a => {
+            let s = a.s;
+            if baguio::is_cancelled(s.cancel) {
+                baguio::close(s.listener);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            loop {
+                let stream, st = baguio::try_accept(s.listener);
+                if st == 0 {
+                    let c = h2c_conn_new(s.crt, stream, s.router, s.cfg,
+                                         s.cancel, s.tracker, s.metrics);
+                    baguio::coro_spawn<H2cTask>(s.crt, H2cTask.Conn { c: c });
+                } else if st == baguio::IO_WOULD_BLOCK {
+                    var spec = baguio::select_new();
+                    baguio::on_readable(spec, s.listener);
+                    baguio::on_cancel(spec, s.cancel);
+                    frame = H2cTask.Accept { s: s };
+                    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+                } else {
+                    break;
+                }
+            }
+            baguio::close(s.listener);
+            return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+        },
+        Conn b => {
+            var c = b.c;
+            if ev == baguio::Event.Cancelled || baguio::is_cancelled(c.cancel) {
+                if !c.goaway_sent {
+                    h2_conn_send_goaway(c.h2, 0, "server shutdown");
+                    c.goaway_sent = true;
+                }
+                let _ = h2c_drain_and_flush(c);
+                h2c_conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+
+            loop {
+                let frc = h2c_drain_and_flush(c);
+                if frc < 0 && frc != baguio::IO_WOULD_BLOCK {
+                    h2c_conn_cleanup(c);
+                    return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                }
+                if h2_conn_is_closed(c.h2) {
+                    if baguio::buf_writer_pending(c.writer) == 0 {
+                        h2c_conn_cleanup(c);
+                        return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                    }
+                    var spec = baguio::select_new();
+                    baguio::on_writable(spec, c.stream);
+                    baguio::on_cancel(spec, c.cancel);
+                    frame = H2cTask.Conn { c: c };
+                    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+                }
+
+                var rx: u8[>..] = [];
+                let n = baguio::try_read(c.stream, rx, 16384);
+                if n > 0 {
+                    let feed_rc = h2_conn_feed(c.h2, rx[..]);
+                    h2c_dispatch_ready(c, H, M);
+                    let frc2 = h2c_drain_and_flush(c);
+                    if feed_rc < 0 || (frc2 < 0 && frc2 != baguio::IO_WOULD_BLOCK) {
+                        if baguio::buf_writer_pending(c.writer) == 0 {
+                            h2c_conn_cleanup(c);
+                            return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                        }
+                    }
+                    continue;
+                }
+                if n == baguio::IO_WOULD_BLOCK {
+                    var spec = baguio::select_new();
+                    baguio::on_readable(spec, c.stream);
+                    if baguio::buf_writer_pending(c.writer) > 0 {
+                        baguio::on_writable(spec, c.stream);
+                    }
+                    baguio::on_cancel(spec, c.cancel);
+                    frame = H2cTask.Conn { c: c };
+                    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+                }
+                // EOF or socket error
+                let _ = h2c_drain_and_flush(c);
+                h2c_conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+        },
+    }
+}
+
+fn run_h2c_worker<H>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: H2cTask&, ev: baguio::Event) -> baguio::PollStep {
+        return step_h2c_task(frame, ev, H, no_middleware);
+    }
+    baguio::coro_worker_loop<H2cTask>(rt, wid, step);
+}
+
+fn run_h2c_worker_with_mw<H, M>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: H2cTask&, ev: baguio::Event) -> baguio::PollStep {
+        return step_h2c_task(frame, ev, H, M);
+    }
+    baguio::coro_worker_loop<H2cTask>(rt, wid, step);
+}
+
+fn start_h2c_server<W>(router: Router, addr: const u8[:], port: i64, cfg: ServerConfig,
+                       shutdown_tok: baguio::CancellationToken) -> ServerHandle, i64[>..] {
+    let workers = if cfg.workers > 0 { cfg.workers } else { 1 };
+    let crt = baguio::coro_runtime_new(workers);
+    let tids = baguio::coro_start_workers(crt, W);
+
+    let listener = baguio::tcp_bind(crt, addr, port, cfg.backlog);
+    assert(baguio::is_valid(listener));
+    let bound_port = baguio::local_port(listener);
+
+    let owns_cancel = shutdown_tok.handle == 0;
+    let cancel = if owns_cancel { baguio::cancel_token_new() } else { shutdown_tok };
+    let tracker = baguio::task_tracker_new();
+    let metrics = metrics_new();
+
+    baguio::coro_spawn<H2cTask>(crt, H2cTask.Accept {
+        s: AcceptState {
+            crt: crt,
+            is_unix: false,
+            listener: listener,
+            unix_listener: baguio::UnixListener { drv: 0, id: 0 },
+            router: router,
+            cfg: cfg,
+            cancel: cancel,
+            tracker: tracker,
+            metrics: metrics,
+        },
+    });
+
+    let handle = ServerHandle {
+        crt: crt,
+        port: bound_port,
+        cancel: cancel,
+        owns_cancel: owns_cancel,
+        tracker: tracker,
+        metrics: metrics,
+        router: router,
+    };
+    return handle, tids;
+}
+
+fn start_h2c_server<W>(router: Router, addr: const u8[:], port: i64,
+                       cfg: ServerConfig) -> ServerHandle, i64[>..] {
+    return start_h2c_server(router, addr, port, cfg, baguio::CancellationToken { handle: 0 }, W);
+}
+
+fn serve_h2c_with_shutdown<W>(router: Router, addr: const u8[:], port: i64, cfg: ServerConfig,
+                              shutdown_tok: baguio::CancellationToken) {
+    let srv, tids = start_h2c_server(router, addr, port, cfg, shutdown_tok, W);
+    baguio::wait_cancelled_blocking(srv.cancel);
+    stop_server(srv, tids[..]);
+}
+
+// ============================================================================
+// TLS 1.3 + ALPN Auto-Negotiating Server (`h2` & `http/1.1` on the Same Port!)
+// ============================================================================
+
+const TLS_PROTO_HANDSHAKE: i64 = 0;
+const TLS_PROTO_H1: i64        = 1;
+const TLS_PROTO_H2: i64        = 2;
+
+const TLS_H1_HEAD: i64         = 0;
+const TLS_H1_BODY_FIXED: i64   = 1;
+const TLS_H1_BODY_CHUNKED: i64 = 2;
+
+struct TlsAcceptState {
+    crt: baguio::CoroRuntime,
+    listener: baguio::TcpListener,
+    router: Router,
+    cfg: ServerConfig,
+    tls_cfg: TlsConfig,
+    cancel: baguio::CancellationToken,
+    tracker: baguio::TaskTracker,
+    metrics: ServerMetrics,
+}
+
+struct TlsConnState {
+    crt: baguio::CoroRuntime,
+    stream: baguio::IoReg,
+    writer: baguio::BufWriter,
+    router: Router,
+    cfg: ServerConfig,
+    cancel: baguio::CancellationToken,
+    tracker: baguio::TaskTracker,
+    metrics: ServerMetrics,
+    tls: TlsConn,
+    h2: H2Conn,
+    req: Request,
+    proto: i64 = 0,
+    h1_phase: i64 = 0,
+    h1_body_rem: i64 = 0,
+    h1_keep_alive: bool = true,
+    h1_head_bytes: i64 = 0,
+    peer_port: i64 = 0,
+    goaway_sent: bool = false,
+    close_after_flush: bool = false,
+    done: bool = false,
+}
+
+fn tls_conn_state_new(crt: baguio::CoroRuntime, s: baguio::TcpStream, router: Router,
+                      cfg: ServerConfig, tls_cfg: TlsConfig,
+                      cancel: baguio::CancellationToken,
+                      tracker: baguio::TaskTracker, metrics: ServerMetrics) -> TlsConnState {
+    let io = baguio::as_io(s);
+    let _ = baguio::set_nodelay(s, true);
+    let peer_port = baguio::peer_port(s);
+    let w = baguio::buf_writer_new(io, 32768);
+    let tc = tls_conn_server(tls_cfg);
+    if metrics.handle != 0 { sagada_metrics_on_conn_open(metrics.handle); }
+    if tracker.handle != 0 { baguio::tracker_enter(tracker); }
+    return TlsConnState {
+        crt: crt,
+        stream: io,
+        writer: w,
+        router: router,
+        cfg: cfg,
+        cancel: cancel,
+        tracker: tracker,
+        metrics: metrics,
+        tls: tc,
+        h2: H2Conn { handle: 0 },
+        req: Request { handle: 0 },
+        proto: TLS_PROTO_HANDSHAKE,
+        h1_phase: TLS_H1_HEAD,
+        h1_body_rem: 0,
+        h1_keep_alive: true,
+        h1_head_bytes: 0,
+        peer_port: peer_port,
+        goaway_sent: false,
+        close_after_flush: false,
+        done: false,
+    };
+}
+
+fn tls_conn_cleanup(c: TlsConnState&) {
+    if c.done { return; }
+    c.done = true;
+    if c.h2.handle != 0 {
+        h2_conn_destroy(c.h2);
+        c.h2 = H2Conn { handle: 0 };
+    }
+    if c.req.handle != 0 {
+        sagada_req_destroy(c.req.handle);
+        c.req = Request { handle: 0 };
+    }
+    if c.tls.handle != 0 {
+        tls_conn_destroy(c.tls);
+        c.tls = TlsConn { handle: 0 };
+    }
+    if c.writer.handle != 0 {
+        baguio::buf_writer_destroy(c.writer);
+        c.writer = baguio::BufWriter { io: baguio::IoReg { drv: 0, id: 0 }, handle: 0 };
+    }
+    if baguio::is_valid(c.stream) {
+        baguio::close(c.stream);
+        c.stream = baguio::IoReg { drv: 0, id: 0 };
+    }
+    if c.metrics.handle != 0 {
+        sagada_metrics_on_conn_close(c.metrics.handle);
+        c.metrics = ServerMetrics { handle: 0 };
+    }
+    if c.tracker.handle != 0 {
+        baguio::tracker_exit(c.tracker);
+        c.tracker = baguio::TaskTracker { handle: 0 };
+    }
+}
+
+fn tls_flush_encrypted(c: TlsConnState&) -> i64 {
+    let enc = tls_drain_encrypted(c.tls);
+    if enc.len > 0 {
+        let _ = baguio::buf_writer_write(c.writer, enc[..]);
+    }
+    if baguio::buf_writer_pending(c.writer) > 0 {
+        return baguio::buf_writer_try_flush(c.writer);
+    }
+    return 0;
+}
+
+fn tls_h2_pump_out(c: TlsConnState&) -> i64 {
+    if c.h2.handle != 0 {
+        let h2_out = h2_conn_drain_out(c.h2);
+        if h2_out.len > 0 {
+            let _ = tls_write_plain(c.tls, h2_out[..]);
+        }
+    }
+    return tls_flush_encrypted(c);
+}
+
+fn tls_h2_dispatch_ready<H, M>(c: TlsConnState&) {
+    loop {
+        let req, sid = h2_conn_pop_ready_stream(c.h2);
+        if req.handle == 0 { break; }
+        sagada_req_set_peer_port(req.handle, c.peer_port);
+        let bytes_in = sagada_req_body_len(req.handle);
+        let ctx = Context {
+            req: req,
+            router: c.router,
+            state: router_state(c.router),
+            metrics: c.metrics,
+            handler_id: 0,
+            route_id: 0,
+            crt: c.crt,
+            stream: c.stream,
+            reader: baguio::BufReader { io: baguio::IoReg { drv: 0, id: 0 }, handle: 0 },
+            writer: c.writer,
+            cancel: c.cancel,
+            h2_conn: c.h2.handle,
+            h2_stream_id: sid,
+        };
+        let res = dispatch_sync(ctx, H, M);
+        let status_code = sagada_resp_status(res.handle);
+        let bytes_out   = sagada_resp_body_len(res.handle);
+        let is_head     = sagada_req_method(req.handle) == METHOD_HEAD;
+        sagada_h2_conn_send_response(c.h2.handle, sid, res.handle, is_head);
+        if c.metrics.handle != 0 {
+            sagada_metrics_on_request(c.metrics.handle, status_code, bytes_in, bytes_out);
+        }
+        response_destroy(res);
+        sagada_req_destroy(req.handle);
+    }
+}
+
+fn tls_h1_process<H, M>(c: TlsConnState&) {
+    loop {
+        if c.close_after_flush { return; }
+        let rx_len = sagada_tls_rx_len(c.tls.handle);
+        if c.h1_phase == TLS_H1_HEAD {
+            if rx_len <= 0 { return; }
+            var buf: u8[>..] = [];
+            sagada_tls_rx_peek(c.tls.handle, buf);
+            let hrc = sagada_req_parse_head(
+                c.req.handle, buf[..],
+                c.cfg.max_headers, c.cfg.max_header_bytes, c.cfg.max_uri_bytes
+            );
+            if hrc == 0 { return; }
+            if hrc < 0 {
+                let err_status = 0 - hrc;
+                let eres = response_new(err_status);
+                var wire: u8[>..] = [];
+                sagada_resp_serialize(eres.handle, false, wire);
+                let _ = tls_write_plain(c.tls, wire[..]);
+                response_destroy(eres);
+                c.close_after_flush = true;
+                return;
+            }
+            sagada_tls_rx_consume(c.tls.handle, hrc);
+            c.h1_head_bytes = hrc;
+            c.h1_keep_alive = sagada_req_keep_alive(c.req.handle);
+            if sagada_req_expect_continue(c.req.handle) {
+                let _ = tls_write_plain(c.tls, "HTTP/1.1 100 Continue\r\n\r\n");
+            }
+            if sagada_req_is_chunked(c.req.handle) {
+                c.h1_phase = TLS_H1_BODY_CHUNKED;
+                continue;
+            }
+            let cl = sagada_req_content_length(c.req.handle);
+            if cl > 0 {
+                if c.cfg.max_body_bytes > 0 && cl > c.cfg.max_body_bytes {
+                    let eres = payload_too_large("Payload Too Large");
+                    var wire: u8[>..] = [];
+                    sagada_resp_serialize(eres.handle, false, wire);
+                    let _ = tls_write_plain(c.tls, wire[..]);
+                    response_destroy(eres);
+                    c.close_after_flush = true;
+                    return;
+                }
+                c.h1_body_rem = cl;
+                c.h1_phase = TLS_H1_BODY_FIXED;
+                continue;
+            }
+            // Body empty -> dispatch immediately!
+        } else if c.h1_phase == TLS_H1_BODY_FIXED {
+            if c.h1_body_rem > 0 {
+                if rx_len <= 0 { return; }
+                var buf: u8[>..] = [];
+                sagada_tls_rx_peek(c.tls.handle, buf);
+                let take = if buf.len > c.h1_body_rem { c.h1_body_rem } else { buf.len };
+                let arc = sagada_req_append_body(c.req.handle, buf[0..take], c.cfg.max_body_bytes);
+                sagada_tls_rx_consume(c.tls.handle, take);
+                if arc < 0 {
+                    let eres = payload_too_large("Payload Too Large");
+                    var wire: u8[>..] = [];
+                    sagada_resp_serialize(eres.handle, false, wire);
+                    let _ = tls_write_plain(c.tls, wire[..]);
+                    response_destroy(eres);
+                    c.close_after_flush = true;
+                    return;
+                }
+                c.h1_body_rem -= take;
+                if c.h1_body_rem > 0 { return; }
+            }
+        } else if c.h1_phase == TLS_H1_BODY_CHUNKED {
+            if rx_len <= 0 { return; }
+            var buf: u8[>..] = [];
+            sagada_tls_rx_peek(c.tls.handle, buf);
+            var consumed: i64 = 0;
+            let crc = sagada_req_feed_chunked(c.req.handle, buf[..], c.cfg.max_body_bytes, consumed);
+            if consumed > 0 { sagada_tls_rx_consume(c.tls.handle, consumed); }
+            if crc == 0 { return; }
+            if crc < 0 {
+                let eres = response_new(0 - crc);
+                var wire: u8[>..] = [];
+                sagada_resp_serialize(eres.handle, false, wire);
+                let _ = tls_write_plain(c.tls, wire[..]);
+                response_destroy(eres);
+                c.close_after_flush = true;
+                return;
+            }
+        }
+
+        // Dispatch complete HTTP/1.1 request!
+        sagada_req_set_peer_port(c.req.handle, c.peer_port);
+        let bytes_in = c.h1_head_bytes + sagada_req_body_len(c.req.handle);
+        let ctx = Context {
+            req: c.req,
+            router: c.router,
+            state: router_state(c.router),
+            metrics: c.metrics,
+            handler_id: 0,
+            route_id: 0,
+            crt: c.crt,
+            stream: c.stream,
+            reader: baguio::BufReader { io: baguio::IoReg { drv: 0, id: 0 }, handle: 0 },
+            writer: c.writer,
+            cancel: c.cancel,
+            h2_conn: 0,
+            h2_stream_id: 0,
+        };
+        let res = dispatch_sync(ctx, H, M);
+        let status_code = sagada_resp_status(res.handle);
+        let close_req   = sagada_resp_should_close(res.handle);
+        let ka          = c.h1_keep_alive && !close_req && !baguio::is_cancelled(c.cancel);
+        var wire: u8[>..] = [];
+        sagada_resp_serialize(res.handle, ka, wire);
+        let bytes_out = wire.len;
+        let _ = tls_write_plain(c.tls, wire[..]);
+        if c.metrics.handle != 0 {
+            sagada_metrics_on_request(c.metrics.handle, status_code, bytes_in, bytes_out);
+        }
+        response_destroy(res);
+
+        if !ka {
+            c.close_after_flush = true;
+            return;
+        }
+        sagada_req_reset(c.req.handle);
+        c.h1_phase = TLS_H1_HEAD;
+        c.h1_body_rem = 0;
+        c.h1_head_bytes = 0;
+    }
+}
+
+enum TlsTask {
+    Accept { s: TlsAcceptState },
+    Conn   { c: TlsConnState },
+}
+
+fn step_tls_task<H, M>(frame: TlsTask&, ev: baguio::Event) -> baguio::PollStep {
+    match frame {
+        Accept a => {
+            let s = a.s;
+            if baguio::is_cancelled(s.cancel) {
+                baguio::close(s.listener);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            loop {
+                let stream, st = baguio::try_accept(s.listener);
+                if st == 0 {
+                    let c = tls_conn_state_new(s.crt, stream, s.router, s.cfg, s.tls_cfg,
+                                               s.cancel, s.tracker, s.metrics);
+                    baguio::coro_spawn<TlsTask>(s.crt, TlsTask.Conn { c: c });
+                } else if st == baguio::IO_WOULD_BLOCK {
+                    var spec = baguio::select_new();
+                    baguio::on_readable(spec, s.listener);
+                    baguio::on_cancel(spec, s.cancel);
+                    frame = TlsTask.Accept { s: s };
+                    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+                } else {
+                    break;
+                }
+            }
+            baguio::close(s.listener);
+            return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+        },
+        Conn b => {
+            var c = b.c;
+            if c.tls.handle == 0 || ev == baguio::Event.Cancelled || baguio::is_cancelled(c.cancel) {
+                if c.proto == TLS_PROTO_H2 && c.h2.handle != 0 && !c.goaway_sent {
+                    h2_conn_send_goaway(c.h2, 0, "server shutdown");
+                    c.goaway_sent = true;
+                    let _ = tls_h2_pump_out(c);
+                }
+                if c.tls.handle != 0 {
+                    tls_shutdown(c.tls);
+                    let _ = tls_flush_encrypted(c);
+                }
+                tls_conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+
+            loop {
+                let frc = if c.proto == TLS_PROTO_H2 {
+                    tls_h2_pump_out(c)
+                } else {
+                    tls_flush_encrypted(c)
+                };
+                if frc < 0 && frc != baguio::IO_WOULD_BLOCK {
+                    tls_conn_cleanup(c);
+                    return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                }
+                if c.close_after_flush || (c.proto == TLS_PROTO_H2 && h2_conn_is_closed(c.h2)) {
+                    if baguio::buf_writer_pending(c.writer) == 0 {
+                        tls_shutdown(c.tls);
+                        let _ = tls_flush_encrypted(c);
+                        tls_conn_cleanup(c);
+                        return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                    }
+                    var spec = baguio::select_new();
+                    baguio::on_writable(spec, c.stream);
+                    baguio::on_cancel(spec, c.cancel);
+                    frame = TlsTask.Conn { c: c };
+                    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+                }
+
+                // Step TLS handshake if not yet completed
+                if c.proto == TLS_PROTO_HANDSHAKE {
+                    let hrc = tls_handshake(c.tls);
+                    let _ = tls_flush_encrypted(c);
+                    if hrc == TLS_HANDSHAKE_ERR {
+                        tls_conn_cleanup(c);
+                        return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                    }
+                    if hrc == TLS_HANDSHAKE_OK {
+                        let alpn = tls_alpn(c.tls);
+                        if alpn[..] == "h2" {
+                            c.h2 = h2_conn_new(100, 16384, 65535);
+                            c.proto = TLS_PROTO_H2;
+                            let _ = tls_h2_pump_out(c);
+                        } else {
+                            c.req = Request { handle: sagada_req_create() };
+                            c.proto = TLS_PROTO_H1;
+                        }
+                        continue;
+                    }
+                } else {
+                    // Drain any already-buffered plaintext in SSL before reading socket
+                    let plain, prc = tls_read_plain(c.tls, 16384);
+                    if prc > 0 {
+                        if c.proto == TLS_PROTO_H2 {
+                            let feed_rc = h2_conn_feed(c.h2, plain[..]);
+                            tls_h2_dispatch_ready(c, H, M);
+                            let _ = tls_h2_pump_out(c);
+                            if feed_rc < 0 { c.close_after_flush = true; }
+                        } else {
+                            sagada_tls_rx_append(c.tls.handle, plain[..]);
+                            tls_h1_process(c, H, M);
+                            let _ = tls_flush_encrypted(c);
+                        }
+                        continue;
+                    }
+                    if prc == TLS_IO_EOF || prc == TLS_IO_ERR {
+                        let _ = tls_flush_encrypted(c);
+                        tls_conn_cleanup(c);
+                        return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                    }
+                }
+
+                // Read encrypted bytes from baguio::TcpStream
+                var enc_in: u8[>..] = [];
+                let n = baguio::try_read(c.stream, enc_in, 16384);
+                if n > 0 {
+                    let _ = tls_feed_encrypted(c.tls, enc_in[..]);
+                    continue;
+                }
+                if n == baguio::IO_WOULD_BLOCK {
+                    var spec = baguio::select_new();
+                    baguio::on_readable(spec, c.stream);
+                    if baguio::buf_writer_pending(c.writer) > 0 {
+                        baguio::on_writable(spec, c.stream);
+                    }
+                    baguio::on_cancel(spec, c.cancel);
+                    frame = TlsTask.Conn { c: c };
+                    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+                }
+                // EOF or socket error
+                let _ = tls_flush_encrypted(c);
+                tls_conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+        },
+    }
+}
+
+fn run_tls_worker<H>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: TlsTask&, ev: baguio::Event) -> baguio::PollStep {
+        return step_tls_task(frame, ev, H, no_middleware);
+    }
+    baguio::coro_worker_loop<TlsTask>(rt, wid, step);
+}
+
+fn run_tls_worker_with_mw<H, M>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: TlsTask&, ev: baguio::Event) -> baguio::PollStep {
+        return step_tls_task(frame, ev, H, M);
+    }
+    baguio::coro_worker_loop<TlsTask>(rt, wid, step);
+}
+
+fn start_tls_server<W>(router: Router, tls_cfg: TlsConfig, addr: const u8[:], port: i64,
+                       cfg: ServerConfig, shutdown_tok: baguio::CancellationToken) -> ServerHandle, i64[>..] {
+    let workers = if cfg.workers > 0 { cfg.workers } else { 1 };
+    let crt = baguio::coro_runtime_new(workers);
+    let tids = baguio::coro_start_workers(crt, W);
+
+    let listener = baguio::tcp_bind(crt, addr, port, cfg.backlog);
+    assert(baguio::is_valid(listener));
+    let bound_port = baguio::local_port(listener);
+
+    let owns_cancel = shutdown_tok.handle == 0;
+    let cancel = if owns_cancel { baguio::cancel_token_new() } else { shutdown_tok };
+    let tracker = baguio::task_tracker_new();
+    let metrics = metrics_new();
+
+    baguio::coro_spawn<TlsTask>(crt, TlsTask.Accept {
+        s: TlsAcceptState {
+            crt: crt,
+            listener: listener,
+            router: router,
+            cfg: cfg,
+            tls_cfg: tls_cfg,
+            cancel: cancel,
+            tracker: tracker,
+            metrics: metrics,
+        },
+    });
+
+    let handle = ServerHandle {
+        crt: crt,
+        port: bound_port,
+        cancel: cancel,
+        owns_cancel: owns_cancel,
+        tracker: tracker,
+        metrics: metrics,
+        router: router,
+    };
+    return handle, tids;
+}
+
+fn start_tls_server<W>(router: Router, tls_cfg: TlsConfig, addr: const u8[:], port: i64,
+                       cfg: ServerConfig) -> ServerHandle, i64[>..] {
+    return start_tls_server(router, tls_cfg, addr, port, cfg, baguio::CancellationToken { handle: 0 }, W);
+}
+
+fn serve_tls_with_shutdown<W>(router: Router, tls_cfg: TlsConfig, addr: const u8[:], port: i64,
+                              cfg: ServerConfig, shutdown_tok: baguio::CancellationToken) {
+    let srv, tids = start_tls_server(router, tls_cfg, addr, port, cfg, shutdown_tok, W);
     baguio::wait_cancelled_blocking(srv.cancel);
     stop_server(srv, tids[..]);
 }

@@ -2,7 +2,7 @@
 
 An Axum-inspired ergonomic async web framework for [The Goose Programming Language](https://github.com/aardappel/goose), built on top of [`baguio`](../baguio) as its Tokio-style work-stealing async runtime.
 
-`sagada` pairs a zero-warning, zero-dependency C11 HTTP/1.1, radix-tree routing, state, crypto/GZIP, RFC 6455 WebSocket, and RUFH resumable-upload engine (compiled automatically via Goose's package build sidecar [`sagada.build`](sagada.build)) with idiomatic Goose APIs for routing, extractors, responses, Tower-HTTP middleware layers, multi-core TCP & Unix domain socket HTTP/1.1 servers, async `coro fn` handlers, chunked streaming, RUFH resumable uploads, compression, signed/encrypted cookies, WebSockets, SSE, static file serving, and in-memory testing.
+`sagada` pairs a zero-warning C11 HTTP/1.1, HTTP/2 (RFC 9113 + HPACK), TLS 1.3 (ALPN/SNI memory BIOs), radix-tree routing, state, crypto/GZIP, RFC 6455 WebSocket, and RUFH resumable-upload engine (compiled automatically via Goose's package build sidecar [`sagada.build`](sagada.build)) with idiomatic Goose APIs for routing, extractors, responses, Tower-HTTP middleware layers, multi-core TCP & Unix domain socket HTTP/1.1 servers, async `coro fn` handlers, chunked streaming, RUFH resumable uploads, compression, signed/encrypted cookies, WebSockets, SSE, static file serving, and in-memory testing.
 
 ---
 
@@ -72,6 +72,8 @@ All networking, event loops, work-stealing scheduling, buffered I/O, timers, can
 | `tower_http::compression` (`gzip`/`deflate`) | `layer_compression`, `layer_compression_min_bytes`, `gzip_*`, `deflate_*`, `Vary: Accept-Encoding` | [`compression.goose`](compression.goose), [`src/sagada_crypto_gzip.c`](src/sagada_crypto_gzip.c) |
 | `axum_extra::extract::cookie::{Signed,Private}CookieJar` | `set_signed_cookie`, `signed_cookie*` (HMAC-SHA256), `set_private_cookie`, `private_cookie*` (ChaCha20-Poly1305 + AAD + key rotation) | [`cookies.goose`](cookies.goose), [`src/sagada_crypto_gzip.c`](src/sagada_crypto_gzip.c) |
 | Unix Domain Socket HTTP/1.1 server | `start_unix_server`, `start_async_unix_server`, `serve_unix_with_shutdown` on `baguio::UnixListener` | [`server.goose`](server.goose) |
+| `axum-server` TLS 1.3 + ALPN (`h2` / `http/1.1`) | `tls_server_new*`, `tls_reload` (zero-downtime), `tls_generate_self_signed`, `start_tls_server` (auto-negotiates `h2` & `http/1.1` on same port) | [`tls.goose`](tls.goose), [`src/sagada_tls.c`](src/sagada_tls.c) |
+| `hyper` HTTP/2 (RFC 9113 + HPACK RFC 7541) | `H2Conn`, `HpackCodec`, `start_h2c_server`, multiplexed streams, flow control, `GOAWAY`, `104` interim `HEADERS` | [`http2.goose`](http2.goose), [`src/sagada_h2.c`](src/sagada_h2.c) |
 | `tower::ServiceExt::oneshot` | `oneshot_req`, `test_get`, `test_post`, `test_post_json`, `test_request`, `http_client_*` | [`testing.goose`](testing.goose) |
 
 ---
@@ -161,7 +163,9 @@ sagada/
 ├── extract.goose          # Path, Query, Header, Auth, Cookie, Body, Json, Form, Multipart, Ext
 ├── router.goose           # Radix-tree Router, nest/merge/fallback, Tower-HTTP layers
 ├── middleware.goose       # Onion-model layer execution & custom middleware pipeline
-├── server.goose           # Multi-core HTTP/1.1 server (sync & async coro fn) on baguio
+├── server.goose           # Multi-core HTTP/1.1, Unix, h2c & TLS 1.3+ALPN servers on baguio
+├── tls.goose              # Non-blocking TLS 1.3, ALPN, SNI & zero-downtime cert reload
+├── http2.goose            # RFC 9113 HTTP/2 multiplexed streams & RFC 7541 HPACK codec
 ├── ws.goose               # RFC 6455 WebSocket upgrade & non-blocking frame API
 ├── sse.goose              # Server-Sent Events (text/event-stream) streaming API
 ├── stream.goose           # HTTP/1.1 Transfer-Encoding: chunked streaming response API
@@ -178,17 +182,19 @@ sagada/
 │   ├── sagada_state.c     # Rwlock StateStore, token-bucket RateLimiter, lock-free Metrics
 │   ├── sagada_ws.c        # Self-contained SHA-1, Base64, RFC 6455 frame codec
 │   ├── sagada_crypto_gzip.c # SHA-256, HMAC-SHA256, ChaCha20-Poly1305, Base64url, Deflate/GZIP
-│   └── sagada_rufh.c      # Thread-safe RUFH resumable upload session store (memory/disk)
+│   ├── sagada_rufh.c      # Thread-safe RUFH resumable upload session store (memory/disk)
+│   ├── sagada_tls.c       # OpenSSL memory-BIO TLS 1.3 / ALPN / SNI / cert hot-reload
+│   └── sagada_h2.c        # Pure C11 RFC 9113 HTTP/2 & RFC 7541 HPACK + Huffman engine
 ├── examples/
 │   ├── hello_world.goose  # Concise quickstart with live loopback requests
 │   ├── rest_api.goose     # Nested `/api/v1` JSON CRUD API + Bearer auth + StateStore
 │   ├── websocket_chat.goose # Live WebSocket echo + SSE stream on async server
 │   └── http_bench.goose   # Multi-core keep-alive throughput benchmark
 └── test/
-    ├── run_tests.sh       # Automated runner for all 11 Goose test suites
+    ├── run_tests.sh       # Automated runner for all 13 Goose test suites
     ├── run_sanitizers.sh  # Strict C11 warning/hardening + UBSan/ASan/TSan audit
     ├── c_audit.c          # Standalone multi-threaded C11 engine stress harness
-    └── test_*.goose       # 11 comprehensive unit, integration, protocol, and soak suites
+    └── test_*.goose       # 13 comprehensive unit, integration, protocol, and soak suites
 ```
 
 ---
@@ -207,7 +213,7 @@ Measured on Linux x86\_64 using [`examples/http_bench.goose`](examples/http_benc
 ## Running Tests & Audits
 
 ```bash
-# Run all 11 Goose unit, protocol, integration, WebSocket, SSE, static-file, and soak suites
+# Run all 13 Goose unit, protocol, integration, WebSocket, SSE, static-file, and soak suites
 bash test/run_tests.sh
 
 # Run strict C11 warning/hardening audit (-Wall -Wextra -Werror -Wpedantic -Wshadow) + UBSan/ASan/TSan

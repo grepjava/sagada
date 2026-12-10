@@ -37,6 +37,8 @@ fn oneshot_req<H, M>(router: Router, req: Request) -> Response {
         reader: baguio::BufReader { io: baguio::IoReg { drv: 0, id: 0 }, handle: 0 },
         writer: baguio::BufWriter { io: baguio::IoReg { drv: 0, id: 0 }, handle: 0 },
         cancel: baguio::CancellationToken { handle: 0 },
+        h2_conn: 0,
+        h2_stream_id: 0,
     };
     return dispatch_sync(ctx, H, M);
 }
