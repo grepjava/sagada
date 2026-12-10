@@ -1,0 +1,241 @@
+// Test Suite 7: RFC 6455 WebSocket Upgrade, Handshake Test Vector, Masked Text/Binary
+// Echo, Fragmented Continuation Frame Reassembly, Ping/Pong, and Close Handshake.
+import std;
+import baguio from "../../baguio";
+import sagada from "..";
+
+const R_WS: i64 = 1;
+
+coro fn ws_dispatch(ctx: sagada::Context) -> sagada::Response
+    yield baguio::Wait resume baguio::Event
+{
+    if sagada::handler_id(ctx) != R_WS {
+        return sagada::not_found("not found");
+    }
+    let ws = sagada::ws_begin_upgrade(ctx);
+    if !ws.ok {
+        return sagada::bad_request("websocket upgrade required");
+    }
+    while !sagada::ws_try_flush(ws) {
+        let ev = yield sagada::ws_wait_writable(ws);
+        if ev == baguio::Event.Closed || ev == baguio::Event.Cancelled {
+            sagada::ws_destroy(ws);
+            return sagada::response_upgraded();
+        }
+    }
+
+    loop {
+        let ev = sagada::ws_try_next(ws);
+        if ev.kind == sagada::WS_WOULD_BLOCK {
+            let wev = yield sagada::ws_wait_readable(ws);
+            if wev == baguio::Event.Closed || wev == baguio::Event.Cancelled { break; }
+            continue;
+        }
+        if ev.kind == sagada::WS_EOF || ev.kind == sagada::WS_ERROR {
+            break;
+        }
+        if ev.kind == sagada::WS_CLOSE {
+            {
+                let reason = sagada::ws_payload(ws);
+                sagada::ws_queue_close(ws, ev.close_code, reason[..]);
+            }
+            while !sagada::ws_try_flush(ws) {
+                let wev = yield sagada::ws_wait_writable(ws);
+                if wev == baguio::Event.Closed || wev == baguio::Event.Cancelled { break; }
+            }
+            break;
+        }
+        if ev.kind == sagada::WS_PING {
+            {
+                let p = sagada::ws_payload(ws);
+                sagada::ws_queue_pong(ws, p[..]);
+            }
+            while !sagada::ws_try_flush(ws) {
+                let wev = yield sagada::ws_wait_writable(ws);
+                if wev == baguio::Event.Closed || wev == baguio::Event.Cancelled { break; }
+            }
+            continue;
+        }
+        if ev.kind == sagada::WS_TEXT {
+            {
+                let msg = sagada::ws_payload(ws);
+                sagada::ws_queue_text(ws, str("echo:", msg[..])[..]);
+            }
+            while !sagada::ws_try_flush(ws) {
+                let wev = yield sagada::ws_wait_writable(ws);
+                if wev == baguio::Event.Closed || wev == baguio::Event.Cancelled { break; }
+            }
+            continue;
+        }
+        if ev.kind == sagada::WS_BINARY {
+            {
+                let bin = sagada::ws_payload(ws);
+                sagada::ws_queue_binary(ws, bin[..]);
+            }
+            while !sagada::ws_try_flush(ws) {
+                let wev = yield sagada::ws_wait_writable(ws);
+                if wev == baguio::Event.Closed || wev == baguio::Event.Cancelled { break; }
+            }
+            continue;
+        }
+    }
+    sagada::ws_destroy(ws);
+    return sagada::response_upgraded();
+}
+
+fn make_ws(ctx: sagada::Context) -> ws_dispatch {
+    return ws_dispatch { ctx: ctx };
+}
+
+thread_fn ws_srv_worker(rt: baguio::CoroRuntime, wid: i64) {
+    sagada::run_async_worker<ws_dispatch>(rt, wid, make_ws);
+}
+
+coro fn ws_client(crt: baguio::CoroRuntime, port: i64, done: baguio::UnboundedChannel) -> i64
+    yield baguio::Wait resume baguio::Event
+{
+    let s, cst = baguio::tcp_connect(crt, "127.0.0.1", port);
+    assert(baguio::is_valid(s));
+    if cst == 0 {
+        loop {
+            let _ = yield baguio::wait_writable(s);
+            let fst = baguio::tcp_finish_connect(s);
+            if fst == 1 { break; }
+        }
+    }
+    baguio::set_nodelay(s, true);
+
+    let reader = baguio::buf_reader_new(s, 8192);
+    let writer = baguio::buf_writer_new(s, 8192);
+
+    // 1. Send RFC 6455 Upgrade handshake with standard test key
+    let _ = baguio::buf_writer_write(writer,
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    while baguio::buf_writer_try_flush(writer) == baguio::IO_WOULD_BLOCK {
+        let _ = yield baguio::wait_writable(s);
+    }
+
+    // Verify 101 Switching Protocols + RFC 6455 Sec-WebSocket-Accept
+    var got_101 = false;
+    var got_accept = false;
+    loop {
+        var n: i64 = 0;
+        var done_h = false;
+        {
+            var line: u8[>..] = [];
+            n = baguio::buf_reader_try_read_line(reader, line);
+            if n > 0 {
+                if n == 2 && line[0] == 13 && line[1] == 10 { done_h = true; }
+                else if line.len >= 12 && line[9] == '1' && line[10] == '0' && line[11] == '1' { got_101 = true; }
+                else if line[..] == "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" { got_accept = true; }
+            }
+        }
+        if n == baguio::IO_WOULD_BLOCK { let _ = yield baguio::wait_readable(s); continue; }
+        assert(n > 0);
+        if done_h { break; }
+    }
+    assert(got_101 && got_accept);
+
+    // 2. Send: (a) Text frame, (b) Fragmented 2-part Text frame, (c) Ping, (d) Binary, (e) Close
+    {
+        let f1 = sagada::ws_encode_client_frame(sagada::WS_TEXT, "hello ws", true, 305419896);
+        let f2a = sagada::ws_encode_client_frame(sagada::WS_TEXT, "frag-", false, 11111111);
+        let f2b = sagada::ws_encode_client_frame(0, "complete", true, 22222222);
+        let f3 = sagada::ws_encode_client_frame(sagada::WS_PING, "keepalive", true, 33333333);
+        let f4 = sagada::ws_encode_client_frame(sagada::WS_BINARY, "BIN\x00DATA", true, 44444444);
+        let f5 = sagada::ws_encode_client_close(1000, "normal", 55555555);
+        let _ = baguio::buf_writer_write(writer, f1[..]);
+        let _ = baguio::buf_writer_write(writer, f2a[..]);
+        let _ = baguio::buf_writer_write(writer, f2b[..]);
+        let _ = baguio::buf_writer_write(writer, f3[..]);
+        let _ = baguio::buf_writer_write(writer, f4[..]);
+        let _ = baguio::buf_writer_write(writer, f5[..]);
+    }
+    while baguio::buf_writer_try_flush(writer) == baguio::IO_WOULD_BLOCK {
+        let _ = yield baguio::wait_writable(s);
+    }
+
+    // 3. Receive and verify all 5 server frames using sagada's WS decoder!
+    let cws = sagada::WsConn {
+        stream: baguio::as_io(s),
+        reader: reader,
+        writer: writer,
+        decoder: sagada::sagada_ws_decoder_create(1048576),
+        cancel: baguio::CancellationToken { .. },
+        ok: true,
+        closed: false,
+    };
+
+    var msg_idx: i64 = 0;
+    while msg_idx < 5 {
+        let e = sagada::ws_try_next(cws);
+        if e.kind == sagada::WS_WOULD_BLOCK {
+            let _ = yield sagada::ws_wait_readable(cws);
+            continue;
+        }
+        if msg_idx == 0 {
+            assert(e.kind == sagada::WS_TEXT);
+            { assert(sagada::ws_payload(cws)[..] == "echo:hello ws"); }
+        } else if msg_idx == 1 {
+            assert(e.kind == sagada::WS_TEXT);
+            { assert(sagada::ws_payload(cws)[..] == "echo:frag-complete"); }
+        } else if msg_idx == 2 {
+            assert(e.kind == sagada::WS_PONG);
+            { assert(sagada::ws_payload(cws)[..] == "keepalive"); }
+        } else if msg_idx == 3 {
+            assert(e.kind == sagada::WS_BINARY);
+            { assert(sagada::ws_payload(cws)[..] == "BIN\x00DATA"); }
+        } else if msg_idx == 4 {
+            assert(e.kind == sagada::WS_CLOSE && e.close_code == 1000);
+            { assert(sagada::ws_payload(cws)[..] == "normal"); }
+        }
+        msg_idx += 1;
+    }
+
+    sagada::ws_destroy(cws);
+    baguio::buf_reader_destroy(reader);
+    baguio::buf_writer_destroy(writer);
+    baguio::close(s);
+    baguio::send_raw(done, 1);
+    return 1;
+}
+
+fn step_wc(f: ws_client&, ev: baguio::Event) -> baguio::PollStep {
+    return baguio::poll_coro(f, ev);
+}
+
+thread_fn wc_worker(rt: baguio::CoroRuntime, wid: i64) {
+    baguio::coro_worker_loop<ws_client>(rt, wid, step_wc);
+}
+
+fn main() {
+    // Verify RFC 6455 §4.2.2 accept key vector directly
+    let acc = sagada::ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+    assert(acc[..] == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    let app = sagada::router_new();
+    let _ = sagada::get(app, "/ws", R_WS);
+
+    var cfg = sagada::server_config_default();
+    cfg.workers = 2;
+    let srv, srv_tids = sagada::start_async_server<ws_dispatch>(app, "127.0.0.1", 0, cfg, ws_srv_worker);
+
+    let ccrt = baguio::coro_runtime_new(1);
+    let ctids = baguio::coro_start_workers(ccrt, wc_worker);
+    let done = baguio::unbounded_channel_new();
+
+    baguio::coro_spawn<ws_client>(ccrt, ws_client { crt: ccrt, port: srv.port, done: done });
+    let r, ok = baguio::recv_blocking_raw(done);
+    assert(ok && r == 1);
+
+    baguio::coro_wait_idle(ccrt);
+    baguio::coro_close(ccrt, ctids[..]);
+    baguio::destroy(done);
+
+    let snap = sagada::metrics_snapshot(srv.metrics);
+    assert(snap.ws_upgrades == 1);
+
+    sagada::stop_server(srv, srv_tids[..]);
+    sagada::router_destroy(app);
+    print("test_websocket: ALL PASSED! (ws_upgrades=", snap.ws_upgrades, ")\n");
+}

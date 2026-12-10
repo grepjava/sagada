@@ -1,0 +1,971 @@
+// sagada/server.goose — Multi-core HTTP/1.1 Server Engine built directly on
+// baguio::CoroRuntime, TcpListener/TcpStream, BufReader/BufWriter, Select,
+// CancellationToken, TaskTracker, Semaphore, and SignalStream.
+namespace sagada;
+
+import std;
+import baguio;
+import .http;
+import .state;
+import .response;
+import .router;
+import .middleware;
+
+// ============================================================================
+// Server Configuration & Handle
+// ============================================================================
+
+struct ServerConfig {
+    workers: i64               = 4,
+    backlog: i64               = 1024,
+    read_buf_cap: i64          = 8192,
+    write_buf_cap: i64         = 8192,
+    max_headers: i64           = 100,
+    max_header_bytes: i64      = 65536,
+    max_uri_bytes: i64         = 8192,
+    max_body_bytes: i64        = 2097152,   // 2 MiB default (exact Axum DefaultBodyLimit!)
+    header_timeout_ms: i64     = 10000,     // 10s
+    keep_alive_timeout_ms: i64 = 60000,     // 60s
+    request_timeout_ms: i64    = 0,         // 0 = no global timeout (override via layer_timeout_ms)
+    tcp_nodelay: bool          = true,
+}
+
+fn server_config_default() -> ServerConfig {
+    return ServerConfig { .. };
+}
+
+struct ServerHandle {
+    crt: baguio::CoroRuntime,
+    port: i64 = 0,
+    cancel: baguio::CancellationToken,
+    owns_cancel: bool = false,
+    tracker: baguio::TaskTracker,
+    metrics: ServerMetrics,
+    router: Router,
+}
+
+// ============================================================================
+// Internal Connection State Machine (shared between Sync and Async servers)
+// ============================================================================
+
+const CONN_READ_HEAD: i64       = 0;
+const CONN_FLUSH_100: i64       = 1;
+const CONN_READ_BODY: i64       = 2;
+const CONN_ACQUIRE_SEM: i64     = 3;
+const CONN_DISPATCH: i64        = 4;
+const CONN_POLL_ASYNC: i64      = 5;
+const CONN_FLUSH_RESP: i64      = 6;
+const CONN_DONE: i64            = 7;
+
+struct AcceptState {
+    crt: baguio::CoroRuntime,
+    listener: baguio::TcpListener,
+    router: Router,
+    cfg: ServerConfig,
+    cancel: baguio::CancellationToken,
+    tracker: baguio::TaskTracker,
+    metrics: ServerMetrics,
+}
+
+struct ConnState {
+    crt: baguio::CoroRuntime,
+    stream: baguio::TcpStream,
+    reader: baguio::BufReader,
+    writer: baguio::BufWriter,
+    req: Request,
+    router: Router,
+    cfg: ServerConfig,
+    cancel: baguio::CancellationToken,
+    tracker: baguio::TaskTracker,
+    metrics: ServerMetrics,
+
+    phase: i64 = 0,
+    served_reqs: i64 = 0,
+    head_bytes_in: i64 = 0,
+    body_rem: i64 = 0,
+    eff_body_limit: i64 = 0,
+    keep_alive: bool = true,
+    close_after: bool = false,
+
+    // Match & middleware state
+    match_rc: i64 = 0,
+    handler_id: i64 = 0,
+    route_id: i64 = 0,
+    eff_route_id: i64 = 0,
+    allow_mask: i64 = 0,
+    head_fb: bool = false,
+    entered_layers: i64 = 0,
+    req_start_ns: i64 = 0,
+
+    // Concurrency & async timeout state
+    sem_handle: u64 = 0,
+    sem_held: bool = false,
+    async_deadline_ns: i64 = 0,
+    async_raced_timeout: bool = false,
+}
+
+fn conn_state_new(crt: baguio::CoroRuntime, stream: baguio::TcpStream,
+                  router: Router, cfg: ServerConfig,
+                  cancel: baguio::CancellationToken, tracker: baguio::TaskTracker,
+                  metrics: ServerMetrics) -> ConnState {
+    if cfg.tcp_nodelay {
+        let _ = baguio::set_nodelay(stream, true);
+    }
+    baguio::tracker_enter(tracker);
+    if metrics.handle != 0 {
+        sagada_metrics_on_conn_open(metrics.handle);
+    }
+    let req = request_new();
+    sagada_req_set_peer_port(req.handle, baguio::peer_port(stream));
+    return ConnState {
+        crt: crt,
+        stream: stream,
+        reader: baguio::buf_reader_new(stream, cfg.read_buf_cap),
+        writer: baguio::buf_writer_new(stream, cfg.write_buf_cap),
+        req: req,
+        router: router,
+        cfg: cfg,
+        cancel: cancel,
+        tracker: tracker,
+        metrics: metrics,
+        phase: CONN_READ_HEAD,
+        ..
+    };
+}
+
+fn conn_release_sem(c: ConnState&) {
+    if c.sem_held && c.sem_handle != 0 {
+        baguio::release(baguio::Semaphore { handle: c.sem_handle }, 1);
+        c.sem_held = false;
+    }
+}
+
+fn conn_cleanup(c: ConnState&) {
+    conn_release_sem(c);
+    if c.req.handle != 0 {
+        request_destroy(c.req);
+        c.req = Request { handle: 0 };
+    }
+    if c.reader.handle != 0 {
+        baguio::buf_reader_destroy(c.reader);
+        c.reader = baguio::BufReader { io: baguio::IoReg { .. }, handle: 0 };
+    }
+    if c.writer.handle != 0 {
+        baguio::buf_writer_destroy(c.writer);
+        c.writer = baguio::BufWriter { io: baguio::IoReg { .. }, handle: 0 };
+    }
+    if baguio::is_valid(c.stream) {
+        let _ = baguio::shutdown_write(c.stream);
+        baguio::close(c.stream);
+        c.stream = baguio::TcpStream { drv: 0, id: 0 };
+    }
+    if c.metrics.handle != 0 {
+        sagada_metrics_on_conn_close(c.metrics.handle);
+    }
+    if c.tracker.handle != 0 {
+        baguio::tracker_exit(c.tracker);
+        c.tracker = baguio::TaskTracker { handle: 0 };
+    }
+    c.phase = CONN_DONE;
+}
+
+fn conn_make_context(c: ConnState) -> Context {
+    return Context {
+        req: c.req,
+        router: c.router,
+        state: router_state(c.router),
+        metrics: c.metrics,
+        handler_id: c.handler_id,
+        route_id: c.route_id,
+        crt: c.crt,
+        stream: baguio::as_io(c.stream),
+        reader: c.reader,
+        writer: c.writer,
+        cancel: c.cancel,
+    };
+}
+
+fn conn_queue_response(c: ConnState&, res: Response, record_metrics: bool) {
+    let status_code = sagada_resp_status(res.handle);
+    let close_req   = sagada_resp_should_close(res.handle);
+    let ka          = c.keep_alive && !c.close_after && !close_req && !baguio::is_cancelled(c.cancel);
+    if !ka { c.close_after = true; }
+
+    var wire: u8[>..] = [];
+    sagada_resp_serialize(res.handle, ka, wire);
+    let bytes_out = wire.len;
+    let _ = baguio::buf_writer_write(c.writer, wire[..]);
+
+    if record_metrics && c.metrics.handle != 0 {
+        let bytes_in = c.head_bytes_in + sagada_req_body_len(c.req.handle);
+        sagada_metrics_on_request(c.metrics.handle, status_code, bytes_in, bytes_out);
+    }
+    response_destroy(res);
+    c.phase = CONN_FLUSH_RESP;
+}
+
+fn conn_queue_protocol_error(c: ConnState&, status_code: i64) {
+    c.keep_alive  = false;
+    c.close_after = true;
+    let msg = status_reason(status_code);
+    let res = text(status_code, msg[..]);
+    sagada_resp_set_close(res.handle, true);
+    conn_queue_response(c, res, true);
+}
+
+fn conn_wait_readable(c: ConnState, timeout_ms: i64) -> baguio::PollStep {
+    var spec = baguio::select_new();
+    baguio::on_readable(spec, c.stream);
+    if c.cancel.handle != 0 {
+        baguio::on_cancel(spec, c.cancel);
+    }
+    if timeout_ms > 0 {
+        baguio::on_timeout_ms(spec, timeout_ms);
+    }
+    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+}
+
+fn conn_wait_writable(c: ConnState) -> baguio::PollStep {
+    var spec = baguio::select_new();
+    baguio::on_writable(spec, c.stream);
+    if c.cancel.handle != 0 {
+        baguio::on_cancel(spec, c.cancel);
+    }
+    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+}
+
+fn is_non_io_wake(ev: baguio::Event) -> bool {
+    if ev == baguio::Event.Closed || ev == baguio::Event.Cancelled || ev == baguio::Event.Timeout {
+        return true;
+    }
+    match ev {
+        Selected s => {
+            // Branch 0 is always the I/O stream; branch >= 1 is cancel or timeout.
+            return s.branch != 0;
+        },
+        _ => { return false; },
+    }
+}
+
+// Step READ_HEAD, FLUSH_100, READ_BODY, ACQUIRE_SEM, and FLUSH_RESP (common to Sync & Async!).
+// Returns:
+//   - PollStep with suspended=true  -> yield to baguio
+//   - PollStep with suspended=false -> either CONN_DISPATCH ready (c.phase == CONN_DISPATCH)
+//                                      or connection closed (c.phase == CONN_DONE)
+fn conn_step_io(c: ConnState&, ev: baguio::Event) -> baguio::PollStep {
+    var cur_ev = ev;
+    loop {
+        if c.phase == CONN_READ_HEAD {
+            if is_non_io_wake(cur_ev) {
+                conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            cur_ev = baguio::Event.Ready;
+
+            var line_rc: i64 = 0;
+            var n: i64 = 0;
+            {
+                var line: u8[>..] = [];
+                n = baguio::buf_reader_try_read_line(c.reader, line);
+                if n > 0 {
+                    if c.head_bytes_in == 0 {
+                        c.req_start_ns = sagada_monotonic_ns();
+                    }
+                    c.head_bytes_in += n;
+                    line_rc = sagada_req_feed_head_line(
+                        c.req.handle, line[..],
+                        c.cfg.max_headers, c.cfg.max_header_bytes, c.cfg.max_uri_bytes
+                    );
+                }
+            }
+            if n == baguio::IO_WOULD_BLOCK {
+                let tmo = if c.head_bytes_in == 0 && c.served_reqs > 0 {
+                    c.cfg.keep_alive_timeout_ms
+                } else {
+                    c.cfg.header_timeout_ms
+                };
+                return conn_wait_readable(c, tmo);
+            }
+            if n <= 0 {
+                conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            if line_rc < 0 {
+                conn_queue_protocol_error(c, -line_rc);
+                continue;
+            }
+            if line_rc == 0 {
+                continue; // more header lines
+            }
+
+            // Head complete!
+            sagada_req_set_start_ns(c.req.handle, c.req_start_ns);
+            c.keep_alive  = sagada_req_keep_alive(c.req.handle);
+            c.close_after = !c.keep_alive;
+
+            // Pre-match router to find effective route-level body limit & concurrency limit
+            var hid: i64 = 0;
+            var rid: i64 = 0;
+            var allow_mask: i64 = 0;
+            var head_fb = false;
+            c.match_rc   = sagada_router_match(c.router.handle, c.req.handle,
+                                               hid, rid, allow_mask, head_fb);
+            c.handler_id = hid;
+            c.route_id   = rid;
+            c.allow_mask = allow_mask;
+            c.head_fb    = head_fb;
+            c.eff_route_id = if c.match_rc == MATCH_OK { rid } else { 0 };
+            c.eff_body_limit = sagada_router_max_body_bytes(
+                c.router.handle, c.eff_route_id, c.cfg.max_body_bytes
+            );
+
+            let is_chunked = sagada_req_is_chunked(c.req.handle);
+            let cl = sagada_req_content_length(c.req.handle);
+            if !is_chunked && c.eff_body_limit > 0 && cl > c.eff_body_limit {
+                if c.metrics.handle != 0 { sagada_metrics_on_body_limit(c.metrics.handle); }
+                conn_queue_protocol_error(c, STATUS_PAYLOAD_TOO_LARGE);
+                continue;
+            }
+            c.body_rem = if is_chunked { -1 } else { cl };
+
+            if sagada_req_expect_continue(c.req.handle) && (is_chunked || cl > 0) {
+                let _ = baguio::buf_writer_write(c.writer, "HTTP/1.1 100 Continue\r\n\r\n");
+                c.phase = CONN_FLUSH_100;
+                continue;
+            }
+            if is_chunked || cl > 0 {
+                c.phase = CONN_READ_BODY;
+            } else {
+                c.phase = CONN_ACQUIRE_SEM;
+            }
+            continue;
+        }
+
+        if c.phase == CONN_FLUSH_100 {
+            if is_non_io_wake(cur_ev) {
+                conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            cur_ev = baguio::Event.Ready;
+            let frc = baguio::buf_writer_try_flush(c.writer);
+            if frc == baguio::IO_WOULD_BLOCK {
+                return conn_wait_writable(c);
+            }
+            if frc < 0 {
+                conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            c.phase = CONN_READ_BODY;
+            continue;
+        }
+
+        if c.phase == CONN_READ_BODY {
+            if is_non_io_wake(cur_ev) {
+                conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            cur_ev = baguio::Event.Ready;
+
+            if sagada_req_is_chunked(c.req.handle) {
+                var n: i64 = 0;
+                var chk_rc: i64 = 0;
+                {
+                    var line: u8[>..] = [];
+                    n = baguio::buf_reader_try_read_line(c.reader, line);
+                    if n > 0 {
+                        var consumed: i64 = 0;
+                        chk_rc = sagada_req_feed_chunked(
+                            c.req.handle, line[..], c.eff_body_limit, consumed
+                        );
+                    }
+                }
+                if n == baguio::IO_WOULD_BLOCK {
+                    return conn_wait_readable(c, c.cfg.header_timeout_ms);
+                }
+                if n <= 0 {
+                    conn_cleanup(c);
+                    return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                }
+                if chk_rc < 0 {
+                    if chk_rc == -STATUS_PAYLOAD_TOO_LARGE && c.metrics.handle != 0 {
+                        sagada_metrics_on_body_limit(c.metrics.handle);
+                    }
+                    conn_queue_protocol_error(c, -chk_rc);
+                    continue;
+                }
+                if chk_rc == 1 {
+                    c.phase = CONN_ACQUIRE_SEM;
+                }
+                continue;
+            } else {
+                if c.body_rem <= 0 {
+                    c.phase = CONN_ACQUIRE_SEM;
+                    continue;
+                }
+                let take = if c.body_rem > 65536 { 65536 } else { c.body_rem };
+                var n: i64 = 0;
+                var app_rc: i64 = 0;
+                {
+                    var chunk: u8[>..] = [];
+                    n = baguio::buf_reader_try_read_exact(c.reader, take, chunk);
+                    if n > 0 {
+                        app_rc = sagada_req_append_body(c.req.handle, chunk[..], c.eff_body_limit);
+                    }
+                }
+                if n == baguio::IO_WOULD_BLOCK {
+                    return conn_wait_readable(c, c.cfg.header_timeout_ms);
+                }
+                if n <= 0 {
+                    conn_cleanup(c);
+                    return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                }
+                if app_rc < 0 {
+                    if app_rc == -STATUS_PAYLOAD_TOO_LARGE && c.metrics.handle != 0 {
+                        sagada_metrics_on_body_limit(c.metrics.handle);
+                    }
+                    conn_queue_protocol_error(c, -app_rc);
+                    continue;
+                }
+                c.body_rem -= n;
+                if c.body_rem <= 0 {
+                    c.phase = CONN_ACQUIRE_SEM;
+                }
+                continue;
+            }
+        }
+
+        if c.phase == CONN_ACQUIRE_SEM {
+            let sem_h = sagada_router_concurrency_sem(c.router.handle, c.eff_route_id);
+            if sem_h != 0 && !c.sem_held {
+                let sem = baguio::Semaphore { handle: sem_h };
+                if baguio::try_acquire(sem, 1) {
+                    c.sem_handle = sem_h;
+                    c.sem_held   = true;
+                } else {
+                    if cur_ev == baguio::Event.Cancelled || cur_ev == baguio::Event.Closed {
+                        conn_cleanup(c);
+                        return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                    }
+                    return baguio::PollStep { wait: baguio::wait_semaphore(sem, 1), suspended: true };
+                }
+            }
+            c.phase = CONN_DISPATCH;
+            return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+        }
+
+        if c.phase == CONN_FLUSH_RESP {
+            if is_non_io_wake(cur_ev) {
+                conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            cur_ev = baguio::Event.Ready;
+            let frc = baguio::buf_writer_try_flush(c.writer);
+            if frc == baguio::IO_WOULD_BLOCK {
+                return conn_wait_writable(c);
+            }
+            if frc < 0 {
+                conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+
+            c.served_reqs += 1;
+            if c.close_after || !c.keep_alive || baguio::is_cancelled(c.cancel) {
+                conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            // Reset for next keep-alive request on same TCP connection!
+            sagada_req_reset(c.req.handle);
+            sagada_req_set_peer_port(c.req.handle, baguio::peer_port(c.stream));
+            c.head_bytes_in = 0;
+            c.body_rem      = 0;
+            c.entered_layers = 0;
+            c.phase         = CONN_READ_HEAD;
+            continue;
+        }
+
+        return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+    }
+}
+
+// ============================================================================
+// Sync HTTP Server Task & Worker Loop (Zero Coroutine Boilerplate!)
+// ============================================================================
+
+enum HttpTask {
+    Accept { s: AcceptState },
+    Conn   { c: ConnState },
+}
+
+fn step_http_task<H, M>(frame: HttpTask&, ev: baguio::Event) -> baguio::PollStep {
+    match frame {
+        Accept a => {
+            let s = a.s;
+            if baguio::is_cancelled(s.cancel) {
+                baguio::close(s.listener);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            loop {
+                let stream, st = baguio::try_accept(s.listener);
+                if st == 0 {
+                    let c = conn_state_new(s.crt, stream, s.router, s.cfg,
+                                           s.cancel, s.tracker, s.metrics);
+                    baguio::coro_spawn<HttpTask>(s.crt, HttpTask.Conn { c: c });
+                } else if st == baguio::IO_WOULD_BLOCK {
+                    var spec = baguio::select_new();
+                    baguio::on_readable(spec, s.listener);
+                    baguio::on_cancel(spec, s.cancel);
+                    frame = HttpTask.Accept { s: s };
+                    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+                } else {
+                    break;
+                }
+            }
+            baguio::close(s.listener);
+            return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+        },
+        Conn b => {
+            var c = b.c;
+            var cur_ev = ev;
+            loop {
+                let io_st = conn_step_io(c, cur_ev);
+                cur_ev = baguio::Event.Ready;
+                if io_st.suspended {
+                    frame = HttpTask.Conn { c: c };
+                    return io_st;
+                }
+                if c.phase == CONN_DONE {
+                    return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                }
+                if c.phase == CONN_DISPATCH {
+                    let ctx = conn_make_context(c);
+                    let short_res, entered = run_layers_before(ctx, c.eff_route_id, M);
+                    var res = short_res;
+                    if res.handle == 0 {
+                        if c.match_rc == MATCH_OK {
+                            res = H(ctx);
+                            if res.handle == 0 {
+                                res = internal_error("handler returned null response");
+                            }
+                            if c.head_fb {
+                                sagada_resp_set_head_only(res.handle, true);
+                            }
+                        } else {
+                            res = make_unmatched_response(c.match_rc, c.allow_mask);
+                        }
+                    }
+                    conn_release_sem(c);
+                    let elapsed_us = (sagada_monotonic_ns() - c.req_start_ns) / 1000;
+                    res = run_layers_after(ctx, c.eff_route_id, entered, res, elapsed_us, M);
+                    conn_queue_response(c, res, true);
+                    continue;
+                }
+            }
+        },
+    }
+}
+
+fn run_worker<H>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: HttpTask&, ev: baguio::Event) -> baguio::PollStep {
+        return step_http_task(frame, ev, H, no_middleware);
+    }
+    baguio::coro_worker_loop<HttpTask>(rt, wid, step);
+}
+
+fn run_worker_with_mw<H, M>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: HttpTask&, ev: baguio::Event) -> baguio::PollStep {
+        return step_http_task(frame, ev, H, M);
+    }
+    baguio::coro_worker_loop<HttpTask>(rt, wid, step);
+}
+
+// ============================================================================
+// Async (`coro fn`) HTTP Server Task & Worker Loop (Timers, Channels, WS, SSE!)
+// ============================================================================
+
+enum AsyncHttpTask<C> {
+    Accept { s: AcceptState },
+    Conn   { c: ConnState },
+    Active { c: ConnState, f: C },
+}
+
+// Wrap a coroutine's yielded Wait with an absolute request timeout deadline (via baguio::Select).
+fn wrap_wait_with_deadline(w: baguio::Wait, deadline_ns: i64) -> baguio::Wait, bool {
+    if deadline_ns <= 0 { return w, false; }
+    var spec = baguio::select_new();
+    var wrapped = true;
+    match w {
+        IoReadable r    => { baguio::on_readable(spec, r.io); },
+        IoWritable r    => { baguio::on_writable(spec, r.io); },
+        ChannelRecv r   => { baguio::on_recv(spec, r.ch); },
+        ChannelSend r   => { baguio::on_send(spec, r.ch); },
+        UnboundedRecv r => { baguio::on_unbounded_recv(spec, r.ch); },
+        Oneshot r       => { baguio::on_oneshot(spec, r.os); },
+        Notify r        => { baguio::on_notify(spec, r.notify); },
+        Watch r         => { baguio::on_watch(spec, r.rx); },
+        Broadcast r     => { baguio::on_broadcast(spec, r.rx); },
+        Mutex r         => { baguio::on_mutex(spec, r.mutex); },
+        RwRead r        => { baguio::on_rw_read(spec, r.rw); },
+        RwWrite r       => { baguio::on_rw_write(spec, r.rw); },
+        Cancelled r     => { baguio::on_cancel(spec, r.token); },
+        Join r          => { baguio::on_join(spec, r.handle); },
+        SleepMs r       => {
+            let target = baguio::now_ns() + r.ms * 1000000;
+            if target > deadline_ns {
+                return baguio::wait_sleep_until(deadline_ns), true;
+            }
+            return w, false;
+        },
+        SleepNs r       => {
+            let target = baguio::now_ns() + r.ns;
+            if target > deadline_ns {
+                return baguio::wait_sleep_until(deadline_ns), true;
+            }
+            return w, false;
+        },
+        SleepUntil r    => {
+            if r.deadline_ns > deadline_ns {
+                return baguio::wait_sleep_until(deadline_ns), true;
+            }
+            return w, false;
+        },
+        _ => { wrapped = false; },
+    }
+    if !wrapped { return w, false; }
+    baguio::on_timeout_at(spec, deadline_ns);
+    return baguio::wait_select(spec), true;
+}
+
+fn step_async_http_task<C, Mk, M>(frame: AsyncHttpTask<C>&, ev: baguio::Event) -> baguio::PollStep {
+    match frame {
+        Accept a => {
+            let s = a.s;
+            if baguio::is_cancelled(s.cancel) {
+                baguio::close(s.listener);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            loop {
+                let stream, st = baguio::try_accept(s.listener);
+                if st == 0 {
+                    let c = conn_state_new(s.crt, stream, s.router, s.cfg,
+                                           s.cancel, s.tracker, s.metrics);
+                    baguio::coro_spawn<AsyncHttpTask<C>>(s.crt, AsyncHttpTask<C>.Conn { c: c });
+                } else if st == baguio::IO_WOULD_BLOCK {
+                    var spec = baguio::select_new();
+                    baguio::on_readable(spec, s.listener);
+                    baguio::on_cancel(spec, s.cancel);
+                    frame = AsyncHttpTask<C>.Accept { s: s };
+                    return baguio::PollStep { wait: baguio::wait_select(spec), suspended: true };
+                } else {
+                    break;
+                }
+            }
+            baguio::close(s.listener);
+            return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+        },
+        Conn b => {
+            var c = b.c;
+            var cur_ev = ev;
+            loop {
+                let io_st = conn_step_io(c, cur_ev);
+                cur_ev = baguio::Event.Ready;
+                if io_st.suspended {
+                    frame = AsyncHttpTask<C>.Conn { c: c };
+                    return io_st;
+                }
+                if c.phase == CONN_DONE {
+                    return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                }
+                if c.phase == CONN_DISPATCH {
+                    let ctx = conn_make_context(c);
+                    let short_res, entered = run_layers_before(ctx, c.eff_route_id, M);
+                    c.entered_layers = entered;
+                    if short_res.handle != 0 {
+                        conn_release_sem(c);
+                        let elapsed_us = (sagada_monotonic_ns() - c.req_start_ns) / 1000;
+                        let res = run_layers_after(ctx, c.eff_route_id, entered, short_res, elapsed_us, M);
+                        conn_queue_response(c, res, true);
+                        continue;
+                    }
+                    if c.match_rc != MATCH_OK {
+                        conn_release_sem(c);
+                        let r0 = make_unmatched_response(c.match_rc, c.allow_mask);
+                        let elapsed_us = (sagada_monotonic_ns() - c.req_start_ns) / 1000;
+                        let res = run_layers_after(ctx, c.eff_route_id, entered, r0, elapsed_us, M);
+                        conn_queue_response(c, res, true);
+                        continue;
+                    }
+
+                    // Launch user's async `coro fn` handler!
+                    let tmo_ms = sagada_router_timeout_ms(
+                        c.router.handle, c.eff_route_id, c.cfg.request_timeout_ms
+                    );
+                    c.async_deadline_ns = if tmo_ms > 0 {
+                        baguio::now_ns() + tmo_ms * 1000000
+                    } else {
+                        0
+                    };
+                    c.async_raced_timeout = false;
+                    c.phase = CONN_POLL_ASYNC;
+                    var f = Mk(ctx);
+                    let st = baguio::poll_coro(f, baguio::Event.Ready);
+                    if !st.suspended {
+                        var res = result(f);
+                        conn_release_sem(c);
+                        if res.handle != 0 && sagada_resp_is_upgraded(res.handle) {
+                            response_destroy(res);
+                            conn_cleanup(c);
+                            return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+                        }
+                        if res.handle == 0 {
+                            res = internal_error("handler returned null response");
+                        }
+                        if c.head_fb { sagada_resp_set_head_only(res.handle, true); }
+                        let elapsed_us = (sagada_monotonic_ns() - c.req_start_ns) / 1000;
+                        res = run_layers_after(ctx, c.eff_route_id, entered, res, elapsed_us, M);
+                        conn_queue_response(c, res, true);
+                        continue;
+                    }
+                    let wrapped_w, raced = wrap_wait_with_deadline(st.wait, c.async_deadline_ns);
+                    c.async_raced_timeout = raced;
+                    frame = AsyncHttpTask<C>.Active { c: c, f: f };
+                    return baguio::PollStep { wait: wrapped_w, suspended: true };
+                }
+            }
+        },
+        Active act => {
+            var c = act.c;
+            var f = act.f;
+
+            // Check if request timeout fired
+            var timed_out = false;
+            var resume_ev = ev;
+            if c.async_deadline_ns > 0 {
+                if c.async_raced_timeout {
+                    match ev {
+                        Selected s => {
+                            if s.branch == 1 {
+                                timed_out = true;
+                            } else {
+                                resume_ev = baguio::Event.Ready;
+                            }
+                        },
+                        Timeout => { timed_out = true; },
+                        _ => {},
+                    }
+                }
+                if !timed_out && baguio::now_ns() >= c.async_deadline_ns {
+                    timed_out = true;
+                }
+            }
+
+            if timed_out {
+                conn_release_sem(c);
+                if c.metrics.handle != 0 { sagada_metrics_on_timeout(c.metrics.handle); }
+                let ctx = conn_make_context(c);
+                let elapsed_us = (sagada_monotonic_ns() - c.req_start_ns) / 1000;
+                let res = run_layers_after(
+                    ctx, c.eff_route_id, c.entered_layers,
+                    gateway_timeout("Gateway Timeout"), elapsed_us, M
+                );
+                conn_queue_response(c, res, true);
+                let io_st = conn_step_io(c, baguio::Event.Ready);
+                if io_st.suspended {
+                    frame = AsyncHttpTask<C>.Conn { c: c };
+                    return io_st;
+                }
+                if c.phase == CONN_DISPATCH {
+                    frame = AsyncHttpTask<C>.Conn { c: c };
+                    return baguio::PollStep { wait: baguio::wait_yield(), suspended: true };
+                }
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+
+            let st = baguio::poll_coro(f, resume_ev);
+            if st.suspended {
+                let wrapped_w, raced = wrap_wait_with_deadline(st.wait, c.async_deadline_ns);
+                c.async_raced_timeout = raced;
+                frame = AsyncHttpTask<C>.Active { c: c, f: f };
+                return baguio::PollStep { wait: wrapped_w, suspended: true };
+            }
+
+            // Coroutine finished!
+            var res = result(f);
+            conn_release_sem(c);
+            if res.handle != 0 && sagada_resp_is_upgraded(res.handle) {
+                response_destroy(res);
+                conn_cleanup(c);
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+            }
+            if res.handle == 0 {
+                res = internal_error("handler returned null response");
+            }
+            if c.head_fb { sagada_resp_set_head_only(res.handle, true); }
+            let ctx = conn_make_context(c);
+            let elapsed_us = (sagada_monotonic_ns() - c.req_start_ns) / 1000;
+            res = run_layers_after(ctx, c.eff_route_id, c.entered_layers, res, elapsed_us, M);
+            conn_queue_response(c, res, true);
+
+            let io_st = conn_step_io(c, baguio::Event.Ready);
+            if io_st.suspended {
+                frame = AsyncHttpTask<C>.Conn { c: c };
+                return io_st;
+            }
+            if c.phase == CONN_DISPATCH {
+                frame = AsyncHttpTask<C>.Conn { c: c };
+                return baguio::PollStep { wait: baguio::wait_yield(), suspended: true };
+            }
+            return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
+        },
+    }
+}
+
+fn run_async_worker<C, Mk>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: AsyncHttpTask<C>&, ev: baguio::Event) -> baguio::PollStep {
+        return step_async_http_task<C>(frame, ev, Mk, no_middleware);
+    }
+    baguio::coro_worker_loop<AsyncHttpTask<C>>(rt, wid, step);
+}
+
+fn run_async_worker_with_mw<C, Mk, M>(rt: baguio::CoroRuntime, wid: i64) {
+    fn step(frame: AsyncHttpTask<C>&, ev: baguio::Event) -> baguio::PollStep {
+        return step_async_http_task<C>(frame, ev, Mk, M);
+    }
+    baguio::coro_worker_loop<AsyncHttpTask<C>>(rt, wid, step);
+}
+
+// ============================================================================
+// High-Level Server Start / Stop / Serve APIs (`axum::serve`)
+// ============================================================================
+
+// Start a multi-core sync HTTP/1.1 server in the background on `addr:port` (port=0 for ephemeral).
+fn start_server<W>(router: Router, addr: const u8[:], port: i64, cfg: ServerConfig,
+                   shutdown_tok: baguio::CancellationToken) -> ServerHandle, i64[>..] {
+    let workers = if cfg.workers > 0 { cfg.workers } else { 1 };
+    let crt = baguio::coro_runtime_new(workers);
+    let tids = baguio::coro_start_workers(crt, W);
+
+    let listener = baguio::tcp_bind(crt, addr, port, cfg.backlog);
+    assert(baguio::is_valid(listener));
+    let bound_port = baguio::local_port(listener);
+
+    let owns_cancel = shutdown_tok.handle == 0;
+    let cancel = if owns_cancel { baguio::cancel_token_new() } else { shutdown_tok };
+    let tracker = baguio::task_tracker_new();
+    let metrics = metrics_new();
+
+    baguio::coro_spawn<HttpTask>(crt, HttpTask.Accept {
+        s: AcceptState {
+            crt: crt,
+            listener: listener,
+            router: router,
+            cfg: cfg,
+            cancel: cancel,
+            tracker: tracker,
+            metrics: metrics,
+        },
+    });
+
+    let handle = ServerHandle {
+        crt: crt,
+        port: bound_port,
+        cancel: cancel,
+        owns_cancel: owns_cancel,
+        tracker: tracker,
+        metrics: metrics,
+        router: router,
+    };
+    return handle, tids;
+}
+
+fn start_server<W>(router: Router, addr: const u8[:], port: i64,
+                   cfg: ServerConfig) -> ServerHandle, i64[>..] {
+    return start_server(router, addr, port, cfg, baguio::CancellationToken { handle: 0 }, W);
+}
+
+// Start a multi-core async (`coro fn`) HTTP/1.1 server in the background.
+fn start_async_server<C, W>(router: Router, addr: const u8[:], port: i64, cfg: ServerConfig,
+                            shutdown_tok: baguio::CancellationToken) -> ServerHandle, i64[>..] {
+    let workers = if cfg.workers > 0 { cfg.workers } else { 1 };
+    let crt = baguio::coro_runtime_new(workers);
+    let tids = baguio::coro_start_workers(crt, W);
+
+    let listener = baguio::tcp_bind(crt, addr, port, cfg.backlog);
+    assert(baguio::is_valid(listener));
+    let bound_port = baguio::local_port(listener);
+
+    let owns_cancel = shutdown_tok.handle == 0;
+    let cancel = if owns_cancel { baguio::cancel_token_new() } else { shutdown_tok };
+    let tracker = baguio::task_tracker_new();
+    let metrics = metrics_new();
+
+    baguio::coro_spawn<AsyncHttpTask<C>>(crt, AsyncHttpTask<C>.Accept {
+        s: AcceptState {
+            crt: crt,
+            listener: listener,
+            router: router,
+            cfg: cfg,
+            cancel: cancel,
+            tracker: tracker,
+            metrics: metrics,
+        },
+    });
+
+    let handle = ServerHandle {
+        crt: crt,
+        port: bound_port,
+        cancel: cancel,
+        owns_cancel: owns_cancel,
+        tracker: tracker,
+        metrics: metrics,
+        router: router,
+    };
+    return handle, tids;
+}
+
+fn start_async_server<C, W>(router: Router, addr: const u8[:], port: i64,
+                            cfg: ServerConfig) -> ServerHandle, i64[>..] {
+    return start_async_server<C>(router, addr, port, cfg, baguio::CancellationToken { handle: 0 }, W);
+}
+
+// Gracefully shut down a running server: stop accepting, cancel idle keep-alive conns,
+// drain in-flight tasks via TaskTracker, and tear down baguio::CoroRuntime cleanly.
+fn stop_server(srv: ServerHandle, tids: const i64[:]) {
+    baguio::cancel(srv.cancel);
+    let _ = baguio::close(srv.tracker);
+    baguio::wait_blocking(srv.tracker);
+    baguio::coro_wait_idle(srv.crt);
+    baguio::coro_close(srv.crt, tids);
+    baguio::destroy(srv.tracker);
+    if srv.owns_cancel {
+        baguio::destroy(srv.cancel);
+    }
+    metrics_destroy(srv.metrics);
+}
+
+// Blocking `axum::serve` with graceful shutdown via `CancellationToken`.
+fn serve_with_shutdown<W>(router: Router, addr: const u8[:], port: i64, cfg: ServerConfig,
+                          shutdown_tok: baguio::CancellationToken) {
+    let srv, tids = start_server(router, addr, port, cfg, shutdown_tok, W);
+    baguio::wait_cancelled_blocking(srv.cancel);
+    stop_server(srv, tids[..]);
+}
+
+// Blocking `axum::serve` for async (`coro fn`) servers with graceful shutdown.
+fn serve_async_with_shutdown<C, W>(router: Router, addr: const u8[:], port: i64, cfg: ServerConfig,
+                                   shutdown_tok: baguio::CancellationToken) {
+    let srv, tids = start_async_server<C>(router, addr, port, cfg, shutdown_tok, W);
+    baguio::wait_cancelled_blocking(srv.cancel);
+    stop_server(srv, tids[..]);
+}
+
+// Blocking `axum::serve` with Ctrl+C graceful shutdown (using `baguio::signal_ctrl_c`).
+fn serve<W>(router: Router, addr: const u8[:], port: i64, cfg: ServerConfig) {
+    let srv, tids = start_server(router, addr, port, cfg, W);
+    let sig = baguio::signal_ctrl_c(srv.crt);
+    loop {
+        if baguio::signal_try_recv(sig) > 0 { break; }
+        baguio::sleep_blocking_ms(25);
+    }
+    baguio::close(sig);
+    stop_server(srv, tids[..]);
+}

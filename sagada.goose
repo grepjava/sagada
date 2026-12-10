@@ -1,0 +1,21 @@
+// sagada — Axum-inspired ergonomic async web framework for Goose on baguio.
+//
+// Entry module: `import sagada from "<path-or-repo>";`
+// Re-exports all HTTP, Router, Extractor, Response, Middleware, State, Server,
+// WebSocket, Server-Sent Events, Static File Serving, and Testing APIs under
+// `namespace sagada;`.
+namespace sagada;
+
+import baguio from "../baguio";
+
+import .http;
+import .state;
+import .response;
+import .extract;
+import .router;
+import .middleware;
+import .ws;
+import .sse;
+import .static_files;
+import .server;
+import .testing;

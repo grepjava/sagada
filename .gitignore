@@ -1,0 +1,16 @@
+# Build artifacts & compiled binaries
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.out
+.goose-cache/
+build/
+tmp/
+/test_*
+/hello_world
+/rest_api
+/websocket_chat
+/http_bench
+skills/
