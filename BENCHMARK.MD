@@ -99,7 +99,30 @@ All H2C workloads used `oha --http2` with `-c <connections>` and `-p 8` (8 concu
 
 ---
 
-## 6. Key Findings
+## 6. Why Sagada Outperforms Axum on HTTP/2 (`h2c`)
+
+Four factors explain the H2C gap — one TCP default that amplified the four lighter workloads, and three architectural differences that account for the **1.46×–2.28×** lead (and **39–55% lower CPU/req**) on the clean, CPU-saturated workloads:
+
+1. **Zero per-stream task spawn or locking (`server.goose` → `step_h2c_task` / `h2c_dispatch_ready`)**
+   - In Sagada, a single connection coroutine exclusively owns `sg_h2_conn_t` with **no locks**. Every ready stream decoded from an incoming burst is dispatched **synchronously inline on the same worker thread** — zero task spawns, zero `Arc`/`Mutex` contention, zero `Waker` wakeups, and zero cross-core cache-line bouncing.
+   - In Axum (`hyper` + `h2` + `tokio`), the connection driver dispatches each stream as an independent async `Future` / task communicating through shared `Mutex`-guarded `RecvStream`/`SendStream` buffers and `Waker` notifications.
+   - This shows up directly in per-request CPU cost: moving from H1 to H2C made **Sagada 2.5× cheaper** (`27.1 µs/req` → **`10.9 µs/req`** on `/plaintext`; `31.1 µs` → **`15.0 µs`** on `POST /json`), while **Axum became more expensive** (`24.1 µs` → `29.2 µs` on `/plaintext`; `30.4 µs` → `33.5 µs` on `POST /json`) because per-stream async scheduling and locking outweighed HTTP/2 syscall batching.
+2. **Syscall and frame coalescing across multiplexed streams**
+   - On HTTP/1.1 keep-alive (1 request in flight per connection), both servers perform ~1 `read` + 1 `write` + `epoll` cycle per request, putting both at ~190–200k req/s.
+   - On HTTP/2 (`-p 8`, 8 concurrent streams per connection), Sagada's [`step_h2c_task`](server.goose) reads up to `16 KiB` of frames in **one `read()`**, dispatches all ready streams in that batch, encodes every response's `HEADERS` + `DATA` + `WINDOW_UPDATE` frames into one contiguous `sg_buf_t`, and flushes the entire batch through a `32 KiB` `BufWriter` in **one `write()`** (`h2c_drain_and_flush`), cutting syscalls per request by ~5–8×.
+3. **Lean single-owner C11 framing & HPACK engine ([`src/sagada_h2.c`](src/sagada_h2.c))**
+   - `sagada_h2.c` is a flat, single-owner C11 state machine with direct static/dynamic HPACK lookup and contiguous output buffering — also keeping H2C RSS at **`8.2 MB`** across ~31M requests (**2.3× smaller** than Axum's `19.1 MB`).
+   - `hyper` + `h2` + `tower` + `axum` carries deeper per-request abstractions (`HeaderMap` hashing, `Bytes` refcounting, `http_body` combinators, and full streaming backpressure state) even for small fixed payloads.
+4. **`TCP_NODELAY` default on the 4 lighter H2C workloads**
+   - Sagada sets `TCP_NODELAY` by default (`baguio::set_nodelay(s, true)` in `h2c_conn_new`). Default `axum::serve(listener, app)` leaves Nagle enabled, causing the four lighter H2C runs to hit Linux's ~40 ms Nagle / Delayed-ACK stall (`p99 = 40.41–40.93 ms`, CPU under-utilized at `413–516%`), widening those four rows to **2.85×–4.58×**.
+   - On the three heavier runs (`POST /json c=32`, `POST /json/order c=16, 32`), Axum never hit the 40 ms stall (`p99 = 1.95–3.35 ms`, `667–683%` CPU), isolating the core architectural advantage of items 1–3 at **1.46×–2.28×**.
+
+### Architectural Trade-Off
+Sagada's `run_h2c_routes` executes handlers synchronously inside the connection task, maximizing throughput for CPU/in-memory/JSON workloads (`~700k req/s` on a 4-core laptop CPU). The trade-off is that Axum's per-stream async tasks allow one stream to `.await` slow downstream I/O (such as a database query) without delaying other streams multiplexed on the same HTTP/2 connection — a concurrency guarantee whose per-stream task and locking cost is paid even when handlers do not yield.
+
+---
+
+## 7. Key Findings
 
 1. **HTTP/1.1 Parity & Slight Lead**: Over Gigabit Ethernet, Sagada led Axum on **10 of 11 HTTP/1.1 workloads** (+0.1% to +2.2%, peaking at **200,634 req/s** on `/plaintext`, **192,278 req/s** on `POST /json`, and **158,699 req/s** on nested `POST /json/order`). On `/plaintext`, Axum used slightly less CPU per request (`22.4–25.1 µs` vs `27.1–28.6 µs`), whereas on the heavier nested `POST /json/order` workload Sagada used **less CPU per request** (`39.8–41.6 µs` vs `41.2–42.8 µs`).
 2. **HTTP/2 (`h2c`) Efficiency**: Sagada won **all 7 H2C workloads**, peaking at **696,539 req/s** on `/plaintext` (`10.9 µs/req`), **500,881 req/s** on typed `POST /json` (**2.28×** Axum's 220,025 req/s at **55.1% less CPU/req**), and **249,620 req/s** on nested `POST /json/order` (**1.46×** Axum's 170,608 req/s at **39.1% less CPU/req**), while using **2.3× less RSS** (`8.2 MB` vs `19.1 MB`).
