@@ -75,11 +75,6 @@ extern fn sagada_router_match(router_h: u64, req_h: u64,
                               allow_mask_out: i64&, head_fallback_out: bool&) -> i64;
 
 extern fn sagada_router_layer_count(router_h: u64, route_id: i64) -> i64;
-extern fn sagada_router_layer_kind(router_h: u64, route_id: i64, idx: i64) -> i64;
-extern fn sagada_router_layer_param_i64(router_h: u64, route_id: i64, idx: i64) -> i64;
-extern fn sagada_router_layer_param_u64(router_h: u64, route_id: i64, idx: i64) -> u64;
-extern fn sagada_router_layer_param_bool(router_h: u64, route_id: i64, idx: i64) -> bool;
-extern fn sagada_router_layer_param_str(router_h: u64, route_id: i64, idx: i64, slot: i64, out: u8[>..]&);
 extern fn sagada_router_layer_snapshot(router_h: u64, route_id: i64, idx: i64,
                                        i64_out: i64&, u64_out: u64&, bool_out: bool&,
                                        s1_out: u8[>..]&, s2_out: u8[>..]&, s3_out: u8[>..]&, s4_out: u8[>..]&)-> i64;

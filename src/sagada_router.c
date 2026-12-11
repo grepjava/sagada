@@ -667,65 +667,6 @@ int64_t sagada_router_layer_count(uint64_t router_h, int64_t route_id) {
     return c;
 }
 
-int64_t sagada_router_layer_kind(uint64_t router_h, int64_t route_id, int64_t idx) {
-    if (!router_h) return 0;
-    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
-    sg_rwlock_rdlock(&rt->lock);
-    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
-    int64_t k = l ? l->kind : 0;
-    sg_rwlock_rdunlock(&rt->lock);
-    return k;
-}
-
-int64_t sagada_router_layer_param_i64(uint64_t router_h, int64_t route_id, int64_t idx) {
-    if (!router_h) return 0;
-    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
-    sg_rwlock_rdlock(&rt->lock);
-    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
-    int64_t v = l ? l->i64_param : 0;
-    sg_rwlock_rdunlock(&rt->lock);
-    return v;
-}
-
-uint64_t sagada_router_layer_param_u64(uint64_t router_h, int64_t route_id, int64_t idx) {
-    if (!router_h) return 0;
-    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
-    sg_rwlock_rdlock(&rt->lock);
-    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
-    uint64_t v = l ? l->u64_param : 0;
-    sg_rwlock_rdunlock(&rt->lock);
-    return v;
-}
-
-bool sagada_router_layer_param_bool(uint64_t router_h, int64_t route_id, int64_t idx) {
-    if (!router_h) return false;
-    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
-    sg_rwlock_rdlock(&rt->lock);
-    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
-    bool v = l ? l->bool_param : false;
-    sg_rwlock_rdunlock(&rt->lock);
-    return v;
-}
-
-void sagada_router_layer_param_str(uint64_t router_h, int64_t route_id, int64_t idx,
-                                   int64_t slot, gs_rref out) {
-    if (!router_h) return;
-    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
-    sg_rwlock_rdlock(&rt->lock);
-    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
-    const sg_buf_t *s = NULL;
-    if (l) {
-        if (slot == 1)      s = &l->s1;
-        else if (slot == 2) s = &l->s2;
-        else if (slot == 3) s = &l->s3;
-        else if (slot == 4) s = &l->s4;
-    }
-    if (s && s->len > 0) {
-        sg_rref_append(out, s->data, s->len);
-    }
-    sg_rwlock_rdunlock(&rt->lock);
-}
-
 int64_t sagada_router_layer_snapshot(uint64_t router_h, int64_t route_id, int64_t idx,
                                      int64_t *i64_out, uint64_t *u64_out, bool *bool_out,
                                      gs_rref s1_out, gs_rref s2_out,

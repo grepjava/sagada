@@ -264,12 +264,6 @@ int64_t  sagada_router_match(uint64_t router_h, uint64_t req_h,
 
 /* Layer inspection for resolved route (ordered outermost [0] -> innermost [count-1]) */
 int64_t  sagada_router_layer_count(uint64_t router_h, int64_t route_id);
-int64_t  sagada_router_layer_kind(uint64_t router_h, int64_t route_id, int64_t idx);
-int64_t  sagada_router_layer_param_i64(uint64_t router_h, int64_t route_id, int64_t idx);
-uint64_t sagada_router_layer_param_u64(uint64_t router_h, int64_t route_id, int64_t idx);
-bool     sagada_router_layer_param_bool(uint64_t router_h, int64_t route_id, int64_t idx);
-void     sagada_router_layer_param_str(uint64_t router_h, int64_t route_id, int64_t idx,
-                                       int64_t slot, gs_rref out);
 int64_t  sagada_router_layer_snapshot(uint64_t router_h, int64_t route_id, int64_t idx,
                                       int64_t *i64_out, uint64_t *u64_out, bool *bool_out,
                                       gs_rref s1_out, gs_rref s2_out, gs_rref s3_out, gs_rref s4_out);

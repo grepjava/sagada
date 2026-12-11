@@ -135,7 +135,7 @@ coro fn demo_realtime_client(crt: baguio::CoroRuntime, port: i64, done: baguio::
             stream: baguio::as_io(s),
             reader: reader,
             writer: writer,
-            decoder: sagada::sagada_ws_decoder_create(1048576),
+            decoder: sagada::sagada_ws_decoder_create_client(1048576),
             cancel: baguio::CancellationToken { .. },
             ok: true,
             closed: false,

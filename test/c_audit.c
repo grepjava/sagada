@@ -1006,6 +1006,37 @@ static void test_observability_engine(void) {
 int main(void) {
     test_http_engine();
     test_bufbag_engine();
+    {
+        /* Negative consume / peek / read_range must be safe no-ops */
+        uint64_t bag = sagada_bufbag_create(1, 0);
+        assert(bag != 0);
+        assert(sagada_bufbag_append(bag, 0, sb("abcdef")));
+        sagada_bufbag_consume(bag, 0, -5);
+        sagada_bufbag_consume(bag, 0, 0);
+        assert(sagada_bufbag_len(bag, 0) == 6);
+        assert(sagada_bufbag_peek_byte(bag, 0, -1) == -1);
+        struct audit_buf tmp = {0};
+        assert(!sagada_bufbag_read_range(bag, 0, -1, 2, &tmp));
+        assert(!sagada_bufbag_read_range(bag, 0, 0, -2, &tmp));
+        sagada_bufbag_consume(bag, 0, 2);
+        sagada_bufbag_consume(bag, 0, -2);
+        assert(sagada_bufbag_len(bag, 0) == 4);
+        assert(sagada_bufbag_peek_byte(bag, 0, 0) == 'c');
+        ab_free(&tmp);
+        sagada_bufbag_destroy(bag);
+
+        /* Multipart cache invalidated when header added later + form cache cap */
+        uint64_t req = sagada_req_create();
+        sagada_req_mcache_mark_ready(req);
+        assert(sagada_req_mcache_ready(req));
+        sagada_req_add_header(req, sb("Content-Type"), sb("multipart/form-data; boundary=X"));
+        assert(!sagada_req_mcache_ready(req));
+        for (int i = 0; i < 70000; i++) {
+            sagada_req_qcache_push(req, sb("a"), sb("1"));
+        }
+        assert(sagada_req_qcache_count(req) == 65536);
+        sagada_req_destroy(req);
+    }
     test_concurrent_router_and_state();
     test_crypto_gzip_engine();
     test_rufh_engine();

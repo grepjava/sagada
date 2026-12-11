@@ -37,21 +37,43 @@ fn mw_append_vary(resp_h: u64, token: const u8[:]) {
     }
 }
 
+fn mw_cors_is_wildcard(allow_origin_cfg: const u8[:]) -> bool {
+    var s: i64 = 0;
+    var e = allow_origin_cfg.len;
+    while s < e && (allow_origin_cfg[s] == ' ' || allow_origin_cfg[s] == '\t') { s += 1; }
+    while e > s && (allow_origin_cfg[e - 1] == ' ' || allow_origin_cfg[e - 1] == '\t') { e -= 1; }
+    return (e - s) == 1 && allow_origin_cfg[s] == '*';
+}
+
 // Evaluate CORS origin matching against layer config (s1 = allow_origin).
+// Supports "*" wildcard, a single origin ("https://app.example"), or a
+// comma-separated origin allowlist ("https://a.example, https://b.example").
 // Per Fetch/CORS security rules, wildcard "*" NEVER reflects an arbitrary Origin
 // and NEVER pairs with `Access-Control-Allow-Credentials: true`.
 fn mw_cors_origin_allowed(allow_origin_cfg: const u8[:],
                           has_origin: bool, origin: const u8[:],
                           out_origin: u8[>..]&) -> bool {
     out_origin.resize(0);
-    if allow_origin_cfg.len == 1 && allow_origin_cfg[0] == '*' {
+    if mw_cors_is_wildcard(allow_origin_cfg) {
         out_origin.push('*');
         return true;
     }
     if !has_origin || origin.len <= 0 { return false; }
-    if allow_origin_cfg == origin {
-        out_origin.append(origin);
-        return true;
+    var p: i64 = 0;
+    while p < allow_origin_cfg.len {
+        let start = p;
+        while p < allow_origin_cfg.len && allow_origin_cfg[p] != ',' { p += 1; }
+        var a = start;
+        var b = p;
+        while a < b && (allow_origin_cfg[a] == ' ' || allow_origin_cfg[a] == '\t') { a += 1; }
+        while b > a && (allow_origin_cfg[b - 1] == ' ' || allow_origin_cfg[b - 1] == '\t') { b -= 1; }
+        if b > a && !((b - a) == 1 && allow_origin_cfg[a] == '*') {
+            if allow_origin_cfg[a..b] == origin {
+                out_origin.append(origin);
+                return true;
+            }
+        }
+        if p < allow_origin_cfg.len && allow_origin_cfg[p] == ',' { p += 1; }
     }
     return false;
 }
@@ -82,7 +104,7 @@ fn mw_run_builtin_before(ctx: Context, kind: i64,
             let has_origin = sagada_req_header_get(req_h, "origin", origin);
             let has_acrm   = sagada_req_header_get(req_h, "access-control-request-method", acrm);
             if has_origin && has_acrm {
-                let is_star = s1.len == 1 && s1[0] == '*';
+                let is_star = mw_cors_is_wildcard(s1);
                 var allow_o: u8[>..] = [];
                 if mw_cors_origin_allowed(s1, has_origin, origin[..], allow_o) {
                     let resp_h = sagada_resp_create(STATUS_NO_CONTENT);
@@ -161,7 +183,12 @@ fn mw_run_builtin_after(ctx: Context, kind: i64,
         var origin: u8[>..] = [];
         let has_origin = sagada_req_header_get(req_h, "origin", origin);
         var allow_o: u8[>..] = [];
-        let is_star = s1.len == 1 && s1[0] == '*';
+        let is_star = mw_cors_is_wildcard(s1);
+        if !is_star {
+            // Whenever responses vary by configured origin(s), always emit `Vary: Origin`
+            // even when Origin is absent or disallowed, preventing shared-cache poisoning.
+            mw_append_vary(resp_h, "Origin");
+        }
         if (has_origin || is_star) &&
            mw_cors_origin_allowed(s1, has_origin, origin[..], allow_o) {
             if !sagada_resp_has_header(resp_h, "Access-Control-Allow-Origin") {
@@ -173,7 +200,7 @@ fn mw_run_builtin_after(ctx: Context, kind: i64,
             if p_bool && !is_star && !sagada_resp_has_header(resp_h, "Access-Control-Allow-Credentials") {
                 sagada_resp_set_header(resp_h, "Access-Control-Allow-Credentials", "true");
             }
-            if has_origin || !is_star {
+            if has_origin {
                 mw_append_vary(resp_h, "Origin");
             }
         }

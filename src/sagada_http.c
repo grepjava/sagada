@@ -22,19 +22,41 @@ typedef struct {
     int64_t      cap;
 } sg_kv_i64_list_t;
 
+#define SAGADA_MAX_CACHE_ENTRIES 65536
+
+/* Compact single-arena KV cache: avoids per-field heap allocations (16 bytes/entry). */
 typedef struct {
-    sg_buf_t name;
-    sg_buf_t filename;
-    sg_buf_t content_type;
-    int64_t  data_off;
-    int64_t  data_len;
-} sg_mp_part_t;
+    uint32_t k_off;
+    uint32_t k_len;
+    uint32_t v_off;
+    uint32_t v_len;
+} sg_kv_span_t;
 
 typedef struct {
-    sg_mp_part_t *items;
+    sg_buf_t      arena;
+    sg_kv_span_t *items;
     int64_t       len;
     int64_t       cap;
-} sg_mp_list_t;
+} sg_kv_cache_t;
+
+/* Compact single-arena multipart part cache (metadata in one arena, body slices by offset). */
+typedef struct {
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t fname_off;
+    uint32_t fname_len;
+    uint32_t ct_off;
+    uint32_t ct_len;
+    int64_t  data_off;
+    int64_t  data_len;
+} sg_mp_span_t;
+
+typedef struct {
+    sg_buf_t      arena;
+    sg_mp_span_t *items;
+    int64_t       len;
+    int64_t       cap;
+} sg_mp_cache_t;
 
 typedef struct {
     int64_t          method;
@@ -58,13 +80,13 @@ typedef struct {
     sg_kv_list_t     ext_str;
     sg_kv_i64_list_t ext_i64;
 
-    /* Parse-once caches for query, form, and multipart extractors */
+    /* Parse-once compact arena caches for query, form, and multipart extractors */
     bool             query_parsed;
-    sg_kv_list_t     query_cache;
+    sg_kv_cache_t    query_cache;
     bool             form_parsed;
-    sg_kv_list_t     form_cache;
+    sg_kv_cache_t    form_cache;
     bool             mp_parsed;
-    sg_mp_list_t     mp_cache;
+    sg_mp_cache_t    mp_cache;
 
     /* Cross-yield incremental HTTP/1.1 head & chunked buffers */
     sg_buf_t         head_acc;
@@ -87,20 +109,63 @@ static void sg_kv_i64_list_free(sg_kv_i64_list_t *l) {
     l->cap   = 0;
 }
 
-static void sg_mp_list_clear(sg_mp_list_t *l) {
-    for (int64_t i = 0; i < l->len; i++) {
-        sg_buf_free(&l->items[i].name);
-        sg_buf_free(&l->items[i].filename);
-        sg_buf_free(&l->items[i].content_type);
-    }
-    l->len = 0;
+static void sg_kv_cache_clear(sg_kv_cache_t *c) {
+    sg_buf_clear(&c->arena);
+    c->len = 0;
 }
 
-static void sg_mp_list_free(sg_mp_list_t *l) {
-    sg_mp_list_clear(l);
-    free(l->items);
-    l->items = NULL;
-    l->cap   = 0;
+static void sg_kv_cache_free(sg_kv_cache_t *c) {
+    sg_buf_free(&c->arena);
+    free(c->items);
+    c->items = NULL;
+    c->len   = 0;
+    c->cap   = 0;
+}
+
+static bool sg_kv_cache_push(sg_kv_cache_t *c,
+                             const uint8_t *k, int64_t klen,
+                             const uint8_t *v, int64_t vlen) {
+    if (c->len >= SAGADA_MAX_CACHE_ENTRIES) return false;
+    if (klen < 0) klen = 0;
+    if (vlen < 0) vlen = 0;
+    if (klen > (int64_t)UINT32_MAX || vlen > (int64_t)UINT32_MAX) return false;
+    if (c->arena.len > (int64_t)UINT32_MAX - klen - vlen) return false;
+    if (c->len == c->cap) {
+        int64_t ncap = c->cap > 0 ? c->cap * 2 : 16;
+        if (ncap > SAGADA_MAX_CACHE_ENTRIES) ncap = SAGADA_MAX_CACHE_ENTRIES;
+        sg_kv_span_t *np = (sg_kv_span_t *)realloc(c->items, (size_t)ncap * sizeof(sg_kv_span_t));
+        if (!np) return false;
+        c->items = np;
+        c->cap   = ncap;
+    }
+    int64_t saved_len = c->arena.len;
+    uint32_t k_off = (uint32_t)c->arena.len;
+    if (klen > 0 && !sg_buf_append(&c->arena, k, klen)) return false;
+    uint32_t v_off = (uint32_t)c->arena.len;
+    if (vlen > 0 && !sg_buf_append(&c->arena, v, vlen)) {
+        c->arena.len = saved_len;
+        if (c->arena.data) c->arena.data[saved_len] = 0;
+        return false;
+    }
+    sg_kv_span_t *sp = &c->items[c->len++];
+    sp->k_off = k_off;
+    sp->k_len = (uint32_t)klen;
+    sp->v_off = v_off;
+    sp->v_len = (uint32_t)vlen;
+    return true;
+}
+
+static void sg_mp_cache_clear(sg_mp_cache_t *c) {
+    sg_buf_clear(&c->arena);
+    c->len = 0;
+}
+
+static void sg_mp_cache_free(sg_mp_cache_t *c) {
+    sg_buf_free(&c->arena);
+    free(c->items);
+    c->items = NULL;
+    c->len   = 0;
+    c->cap   = 0;
 }
 
 static void sg_req_split_target(sg_request_t *r, const uint8_t *target, int64_t len) {
@@ -120,7 +185,7 @@ static void sg_req_split_target(sg_request_t *r, const uint8_t *target, int64_t 
         sg_buf_clear(&r->raw_query);
     }
     r->query_parsed = false;
-    sg_kv_list_clear(&r->query_cache);
+    sg_kv_cache_clear(&r->query_cache);
 }
 
 uint64_t sagada_req_create(void) {
@@ -155,11 +220,11 @@ void sagada_req_reset(uint64_t req_h) {
     sg_kv_list_clear(&r->ext_str);
     sg_kv_i64_list_clear(&r->ext_i64);
     r->query_parsed = false;
-    sg_kv_list_clear(&r->query_cache);
+    sg_kv_cache_clear(&r->query_cache);
     r->form_parsed  = false;
-    sg_kv_list_clear(&r->form_cache);
+    sg_kv_cache_clear(&r->form_cache);
     r->mp_parsed    = false;
-    sg_mp_list_clear(&r->mp_cache);
+    sg_mp_cache_clear(&r->mp_cache);
     sg_buf_clear(&r->head_acc);
     r->chk_state = 0;
     r->chk_rem   = 0;
@@ -178,9 +243,9 @@ void sagada_req_destroy(uint64_t req_h) {
     sg_kv_list_free(&r->params);
     sg_kv_list_free(&r->ext_str);
     sg_kv_i64_list_free(&r->ext_i64);
-    sg_kv_list_free(&r->query_cache);
-    sg_kv_list_free(&r->form_cache);
-    sg_mp_list_free(&r->mp_cache);
+    sg_kv_cache_free(&r->query_cache);
+    sg_kv_cache_free(&r->form_cache);
+    sg_mp_cache_free(&r->mp_cache);
     sg_buf_free(&r->head_acc);
     sg_buf_free(&r->chk_line);
     free(r);
@@ -226,6 +291,10 @@ void sagada_req_add_header(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t va
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     sg_kv_list_push(&r->headers, key.data, key.len,
                     val.data ? val.data : (const uint8_t *)"", val.len);
+    if (r->mp_parsed) {
+        r->mp_parsed = false;
+        sg_mp_cache_clear(&r->mp_cache);
+    }
 }
 
 int64_t sagada_req_append_body(uint64_t req_h, sagada_bytes_t data, int64_t max_body_bytes) {
@@ -239,11 +308,11 @@ int64_t sagada_req_append_body(uint64_t req_h, sagada_bytes_t data, int64_t max_
         if (!sg_buf_append(&r->body, data.data, data.len)) return -500;
         if (r->form_parsed) {
             r->form_parsed = false;
-            sg_kv_list_clear(&r->form_cache);
+            sg_kv_cache_clear(&r->form_cache);
         }
         if (r->mp_parsed) {
             r->mp_parsed = false;
-            sg_mp_list_clear(&r->mp_cache);
+            sg_mp_cache_clear(&r->mp_cache);
         }
     }
     return r->body.len;
@@ -310,9 +379,9 @@ void sagada_req_qcache_mark_ready(uint64_t req_h) {
 void sagada_req_qcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val) {
     if (!req_h) return;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
-    sg_kv_list_push(&r->query_cache,
-                    key.data ? key.data : (const uint8_t *)"", key.len,
-                    val.data ? val.data : (const uint8_t *)"", val.len);
+    sg_kv_cache_push(&r->query_cache,
+                     key.data ? key.data : (const uint8_t *)"", key.len,
+                     val.data ? val.data : (const uint8_t *)"", val.len);
 }
 
 int64_t sagada_req_qcache_count(uint64_t req_h) {
@@ -322,10 +391,11 @@ int64_t sagada_req_qcache_count(uint64_t req_h) {
 int64_t sagada_req_qcache_count_for(uint64_t req_h, sagada_bytes_t key) {
     if (!req_h) return 0;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    const uint8_t *base = r->query_cache.arena.data ? r->query_cache.arena.data : (const uint8_t *)"";
     int64_t c = 0;
     for (int64_t i = 0; i < r->query_cache.len; i++) {
-        if (sg_eq(r->query_cache.items[i].key.data, r->query_cache.items[i].key.len,
-                  key.data, key.len)) {
+        const sg_kv_span_t *sp = &r->query_cache.items[i];
+        if (sg_eq(base + sp->k_off, (int64_t)sp->k_len, key.data, key.len)) {
             c++;
         }
     }
@@ -335,12 +405,13 @@ int64_t sagada_req_qcache_count_for(uint64_t req_h, sagada_bytes_t key) {
 bool sagada_req_qcache_get_at(uint64_t req_h, sagada_bytes_t key, int64_t idx, gs_rref out) {
     if (!req_h || idx < 0) return false;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    const uint8_t *base = r->query_cache.arena.data ? r->query_cache.arena.data : (const uint8_t *)"";
     int64_t seen = 0;
     for (int64_t i = 0; i < r->query_cache.len; i++) {
-        if (sg_eq(r->query_cache.items[i].key.data, r->query_cache.items[i].key.len,
-                  key.data, key.len)) {
+        const sg_kv_span_t *sp = &r->query_cache.items[i];
+        if (sg_eq(base + sp->k_off, (int64_t)sp->k_len, key.data, key.len)) {
             if (seen == idx) {
-                sg_rref_append(out, r->query_cache.items[i].val.data, r->query_cache.items[i].val.len);
+                if (sp->v_len > 0) sg_rref_append(out, base + sp->v_off, (int64_t)sp->v_len);
                 return true;
             }
             seen++;
@@ -360,18 +431,19 @@ void sagada_req_fcache_mark_ready(uint64_t req_h) {
 void sagada_req_fcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val) {
     if (!req_h) return;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
-    sg_kv_list_push(&r->form_cache,
-                    key.data ? key.data : (const uint8_t *)"", key.len,
-                    val.data ? val.data : (const uint8_t *)"", val.len);
+    sg_kv_cache_push(&r->form_cache,
+                     key.data ? key.data : (const uint8_t *)"", key.len,
+                     val.data ? val.data : (const uint8_t *)"", val.len);
 }
 
 bool sagada_req_fcache_get(uint64_t req_h, sagada_bytes_t key, gs_rref out) {
     if (!req_h) return false;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    const uint8_t *base = r->form_cache.arena.data ? r->form_cache.arena.data : (const uint8_t *)"";
     for (int64_t i = 0; i < r->form_cache.len; i++) {
-        if (sg_eq(r->form_cache.items[i].key.data, r->form_cache.items[i].key.len,
-                  key.data, key.len)) {
-            sg_rref_append(out, r->form_cache.items[i].val.data, r->form_cache.items[i].val.len);
+        const sg_kv_span_t *sp = &r->form_cache.items[i];
+        if (sg_eq(base + sp->k_off, (int64_t)sp->k_len, key.data, key.len)) {
+            if (sp->v_len > 0) sg_rref_append(out, base + sp->v_off, (int64_t)sp->v_len);
             return true;
         }
     }
@@ -390,9 +462,16 @@ void sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_bytes_t 
                             sagada_bytes_t ct, int64_t data_off, int64_t data_len) {
     if (!req_h) return;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    if (r->mp_cache.len >= SAGADA_MAX_CACHE_ENTRIES) return;
+    int64_t nlen = (name.data && name.len > 0) ? name.len : 0;
+    int64_t flen = (filename.data && filename.len > 0) ? filename.len : 0;
+    int64_t clen = (ct.data && ct.len > 0) ? ct.len : 0;
+    if (nlen > (int64_t)UINT32_MAX || flen > (int64_t)UINT32_MAX || clen > (int64_t)UINT32_MAX) return;
+    if (r->mp_cache.arena.len > (int64_t)UINT32_MAX - nlen - flen - clen) return;
     if (r->mp_cache.len == r->mp_cache.cap) {
         int64_t ncap = r->mp_cache.cap > 0 ? r->mp_cache.cap * 2 : 8;
-        sg_mp_part_t *np = (sg_mp_part_t *)realloc(r->mp_cache.items, (size_t)ncap * sizeof(sg_mp_part_t));
+        if (ncap > SAGADA_MAX_CACHE_ENTRIES) ncap = SAGADA_MAX_CACHE_ENTRIES;
+        sg_mp_span_t *np = (sg_mp_span_t *)realloc(r->mp_cache.items, (size_t)ncap * sizeof(sg_mp_span_t));
         if (!np) return;
         r->mp_cache.items = np;
         r->mp_cache.cap   = ncap;
@@ -401,15 +480,30 @@ void sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_bytes_t 
         data_off = 0;
         data_len = 0;
     }
-    sg_mp_part_t *p = &r->mp_cache.items[r->mp_cache.len++];
-    sg_buf_init(&p->name);
-    sg_buf_init(&p->filename);
-    sg_buf_init(&p->content_type);
-    if (name.data && name.len > 0) sg_buf_set(&p->name, name.data, name.len);
-    if (filename.data && filename.len > 0) sg_buf_set(&p->filename, filename.data, filename.len);
-    if (ct.data && ct.len > 0) sg_buf_set(&p->content_type, ct.data, ct.len);
-    p->data_off = data_off;
-    p->data_len = data_len;
+    int64_t saved_len = r->mp_cache.arena.len;
+    uint32_t name_off = (uint32_t)r->mp_cache.arena.len;
+    if (nlen > 0 && !sg_buf_append(&r->mp_cache.arena, name.data, nlen)) return;
+    uint32_t fname_off = (uint32_t)r->mp_cache.arena.len;
+    if (flen > 0 && !sg_buf_append(&r->mp_cache.arena, filename.data, flen)) {
+        r->mp_cache.arena.len = saved_len;
+        if (r->mp_cache.arena.data) r->mp_cache.arena.data[saved_len] = 0;
+        return;
+    }
+    uint32_t ct_off = (uint32_t)r->mp_cache.arena.len;
+    if (clen > 0 && !sg_buf_append(&r->mp_cache.arena, ct.data, clen)) {
+        r->mp_cache.arena.len = saved_len;
+        if (r->mp_cache.arena.data) r->mp_cache.arena.data[saved_len] = 0;
+        return;
+    }
+    sg_mp_span_t *p = &r->mp_cache.items[r->mp_cache.len++];
+    p->name_off  = name_off;
+    p->name_len  = (uint32_t)nlen;
+    p->fname_off = fname_off;
+    p->fname_len = (uint32_t)flen;
+    p->ct_off    = ct_off;
+    p->ct_len    = (uint32_t)clen;
+    p->data_off  = data_off;
+    p->data_len  = data_len;
 }
 
 int64_t sagada_req_mcache_count(uint64_t req_h) {
@@ -420,7 +514,10 @@ bool sagada_req_mcache_name(uint64_t req_h, int64_t idx, gs_rref out) {
     if (!req_h) return false;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     if (idx < 0 || idx >= r->mp_cache.len) return false;
-    sg_rref_append(out, r->mp_cache.items[idx].name.data, r->mp_cache.items[idx].name.len);
+    const sg_mp_span_t *p = &r->mp_cache.items[idx];
+    if (p->name_len > 0 && r->mp_cache.arena.data) {
+        sg_rref_append(out, r->mp_cache.arena.data + p->name_off, (int64_t)p->name_len);
+    }
     return true;
 }
 
@@ -428,7 +525,10 @@ bool sagada_req_mcache_filename(uint64_t req_h, int64_t idx, gs_rref out) {
     if (!req_h) return false;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     if (idx < 0 || idx >= r->mp_cache.len) return false;
-    sg_rref_append(out, r->mp_cache.items[idx].filename.data, r->mp_cache.items[idx].filename.len);
+    const sg_mp_span_t *p = &r->mp_cache.items[idx];
+    if (p->fname_len > 0 && r->mp_cache.arena.data) {
+        sg_rref_append(out, r->mp_cache.arena.data + p->fname_off, (int64_t)p->fname_len);
+    }
     return true;
 }
 
@@ -436,7 +536,10 @@ bool sagada_req_mcache_ct(uint64_t req_h, int64_t idx, gs_rref out) {
     if (!req_h) return false;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     if (idx < 0 || idx >= r->mp_cache.len) return false;
-    sg_rref_append(out, r->mp_cache.items[idx].content_type.data, r->mp_cache.items[idx].content_type.len);
+    const sg_mp_span_t *p = &r->mp_cache.items[idx];
+    if (p->ct_len > 0 && r->mp_cache.arena.data) {
+        sg_rref_append(out, r->mp_cache.arena.data + p->ct_off, (int64_t)p->ct_len);
+    }
     return true;
 }
 
@@ -444,7 +547,7 @@ bool sagada_req_mcache_data(uint64_t req_h, int64_t idx, gs_rref out) {
     if (!req_h) return false;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     if (idx < 0 || idx >= r->mp_cache.len) return false;
-    sg_mp_part_t *p = &r->mp_cache.items[idx];
+    const sg_mp_span_t *p = &r->mp_cache.items[idx];
     if (p->data_len > 0 && r->body.data && p->data_off <= r->body.len &&
         p->data_len <= r->body.len - p->data_off) {
         sg_rref_append(out, r->body.data + p->data_off, p->data_len);

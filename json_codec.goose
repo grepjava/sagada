@@ -6,9 +6,8 @@
 //   - Primitives: `bool`, `i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`
 //     (non-finite floats `±Inf`/`NaN` are rejected on read as range errors)
 //   - Strings: `u8[>..]`, `u8[>..<]`, `u8[..]` (runtime-bounded — initialize with
-//     `= [..N]` because default `u8[..]` has capacity 0), `u8[..N]` for common
-//     capacities (`1..8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 160,
-//     192, 256, 384, 512, 1024, 2048, 4096, 8192`), and (on write) `const u8[:]`
+//     `= [..K]` for any arbitrary capacity K), `u8[..N]` for capacities `1..64`
+//     plus common larger sizes up to `16384`, and (on write) `const u8[:]`
 //   - Collections: `T[>..]`, `T[>..<]`, and fixed-size `T[N]` (including `u8[N]`
 //     as a JSON integer array `[0, 1, ...]`, round-tripping cleanly)
 //   - Nullability: `Nullable<T>` (`Null` <-> `null`, `Some { value }` <-> value)
@@ -70,14 +69,28 @@ struct JsonEnum<E> {
     value: E,
 }
 
+// Open-addressed hash table slot for O(1) duplicate unknown-key detection.
+struct JsonKeySlot {
+    obj_id: i64 = 0,
+    hash: u64 = 0,
+    off: i64 = 0,
+    len: i64 = 0,
+}
+
 // Mutable state threaded through recursive `json_read` calls (avoids owning
 // local growable buffers inside `recursive fn` bodies).
 root struct JsonReadState {
     path: u8[>..<] = [],
     err: u8[>..] = [],
     scratch: u8[>..] = [],
+    key_scratch: u8[>..] = [],
     seen: bool[>..<] = [],
-    seen_keys: u8[>..<] = [],
+    seen_keys: u8[>..] = [],
+    ht: JsonKeySlot[>..<] = [],
+    ht_count: i64 = 0,
+    ht_min_live: i64 = 1,
+    next_obj_id: i64 = 1,
+    obj_depth: i64 = 0,
     alloc_bytes: i64 = 0,
     max_alloc_bytes: i64 = 0,
     measure_only: bool = false,
@@ -168,40 +181,80 @@ fn json_charge_alloc(st: JsonReadState&, bytes: i64) -> bool {
     return true;
 }
 
-// Records an unknown object key in the current object's frame (`keys_base..`).
-// Returns false if the exact same key was already seen in this object.
-fn json_seen_key_add(st: JsonReadState&, keys_base: i64, key: const u8[:]) -> bool {
-    var pos = keys_base;
-    while pos + 4 <= st.seen_keys.len {
-        let klen: i64 = st.seen_keys[pos]
-                      | ((st.seen_keys[pos + 1] as i64) << 8)
-                      | ((st.seen_keys[pos + 2] as i64) << 16)
-                      | ((st.seen_keys[pos + 3] as i64) << 24);
-        pos += 4;
-        if pos + klen > st.seen_keys.len { break; }
-        if klen == key.len {
-            var eq = true;
-            for i in klen {
-                if st.seen_keys[pos + i] != key[i] { eq = false; break; }
-            }
-            if eq { return false; }
-        }
-        pos += klen;
+fn json_hash_key(obj_id: i64, key: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037 ^ ((obj_id as u64) * 11400714819323198485);
+    for i in key.len {
+        h = (h ^ key[i]) * 1099511628211;
     }
-    let n = key.len;
-    st.seen_keys.push((n & 255) as u8);
-    st.seen_keys.push(((n >> 8) & 255) as u8);
-    st.seen_keys.push(((n >> 16) & 255) as u8);
-    st.seen_keys.push(((n >> 24) & 255) as u8);
-    for i in n {
-        st.seen_keys.push(key[i]);
-    }
-    return true;
+    if h == 0 { h = 1; }
+    return h;
 }
 
-fn json_seen_keys_pop(st: JsonReadState&, keys_base: i64) {
-    if st.seen_keys.len > keys_base {
-        st.seen_keys.pop_n(st.seen_keys.len - keys_base);
+fn json_ht_grow(st: JsonReadState&) {
+    let old_cap = st.ht.len;
+    let new_cap: i64 = if old_cap == 0 { 64 } else { old_cap * 2 };
+    let mask = (new_cap - 1) as u64;
+    var next_ht: JsonKeySlot[>..<] = [];
+    for _ in new_cap {
+        next_ht.push(JsonKeySlot { obj_id: 0, hash: 0, off: 0, len: 0 });
+    }
+    var live: i64 = 0;
+    for i in old_cap {
+        let sl = st.ht[i];
+        if sl.obj_id >= st.ht_min_live {
+            var idx = (sl.hash & mask) as i64;
+            while next_ht[idx].obj_id != 0 {
+                idx = (((idx + 1) as u64) & mask) as i64;
+            }
+            next_ht[idx] = sl;
+            live++;
+        }
+    }
+    st.ht.clear();
+    for i in new_cap {
+        st.ht.push(next_ht[i]);
+    }
+    st.ht_count = live;
+}
+
+// Records an unknown object key in the current object (`obj_id`) in O(1) amortized time.
+// Returns false if the exact same decoded key was already seen in this object.
+fn json_seen_key_add(st: JsonReadState&, obj_id: i64, key: const u8[:]) -> bool {
+    if st.ht.len == 0 || (st.ht_count + 1) * 2 >= st.ht.len {
+        json_ht_grow(st);
+    }
+    let mask = (st.ht.len - 1) as u64;
+    let h = json_hash_key(obj_id, key);
+    var idx = (h & mask) as i64;
+    loop {
+        let sl = st.ht[idx];
+        if sl.obj_id < st.ht_min_live {
+            let off = st.seen_keys.len;
+            st.seen_keys.append(key);
+            st.ht[idx] = JsonKeySlot { obj_id: obj_id, hash: h, off: off, len: key.len };
+            st.ht_count++;
+            return true;
+        }
+        if sl.obj_id == obj_id && sl.hash == h && sl.len == key.len {
+            if st.seen_keys[sl.off..sl.off + sl.len] == key {
+                return false;
+            }
+        }
+        idx = (((idx + 1) as u64) & mask) as i64;
+    }
+}
+
+fn json_struct_exit(st: JsonReadState&, field_count: i64) {
+    if field_count > 0 {
+        st.seen.pop_n(field_count);
+    }
+    if st.obj_depth > 0 {
+        st.obj_depth--;
+        if st.obj_depth == 0 {
+            st.ht_min_live = st.next_obj_id;
+            st.ht_count = 0;
+            st.seen_keys.clear();
+        }
     }
 }
 
@@ -292,35 +345,92 @@ fn json_write_val(out: u8[>..]&, v: const u8[..]&, p: i32) {
 // Matching set of `u8[..N]` bounded-string overloads on write and read so
 // every bounded string round-trips as a JSON string, while fixed `u8[N]`
 // arrays fall through to Rank 2 and round-trip as JSON byte arrays `[...]`.
-fn json_write_val(out: u8[>..]&, v: const u8[..1]&, p: i32)    { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..2]&, p: i32)    { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..3]&, p: i32)    { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..4]&, p: i32)    { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..5]&, p: i32)    { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..6]&, p: i32)    { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..7]&, p: i32)    { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..8]&, p: i32)    { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..10]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..12]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..16]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..20]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..24]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..32]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..40]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..48]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..64]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..80]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..96]&, p: i32)   { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..128]&, p: i32)  { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..160]&, p: i32)  { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..192]&, p: i32)  { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..256]&, p: i32)  { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..384]&, p: i32)  { let _ = p; json::format_string(out, v[..]); }
-fn json_write_val(out: u8[>..]&, v: const u8[..512]&, p: i32)  { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..1]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..2]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..3]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..4]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..5]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..6]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..7]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..8]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..9]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..10]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..11]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..12]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..13]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..14]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..15]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..16]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..17]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..18]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..19]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..20]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..21]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..22]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..23]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..24]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..25]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..26]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..27]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..28]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..29]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..30]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..31]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..32]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..33]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..34]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..35]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..36]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..37]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..38]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..39]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..40]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..41]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..42]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..43]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..44]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..45]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..46]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..47]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..48]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..49]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..50]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..51]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..52]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..53]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..54]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..55]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..56]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..57]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..58]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..59]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..60]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..61]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..62]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..63]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..64]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..72]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..80]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..96]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..100]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..120]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..128]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..160]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..192]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..200]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..250]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..255]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..256]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..300]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..384]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..500]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..512]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..1000]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
 fn json_write_val(out: u8[>..]&, v: const u8[..1024]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
 fn json_write_val(out: u8[>..]&, v: const u8[..2048]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
 fn json_write_val(out: u8[>..]&, v: const u8[..4096]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
 fn json_write_val(out: u8[>..]&, v: const u8[..8192]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[..16384]&, p: i32) { let _ = p; json::format_string(out, v[..]); }
 
 // Rank 1: Disjoint generic containers (`T[>..]`, `T[>..<]`, `Nullable<T>`, `JsonEnum<E>`)
 recursive fn json_write_val<T>(out: u8[>..]&, v: const T[>..]&, p: i32) {
@@ -688,11 +798,25 @@ fn json_read_val(r: json::Reader&, out: f32&, st: JsonReadState&, p: i32) -> boo
     if st.measure_only { st.alloc_bytes += 4; return true; }
     let v = json::read_number(r);
     if r.error.len > 0 { json_set_reader_error(r, st); return false; }
-    if !json_is_finite_f64(v) || v > 3.4028234663852886e38 || v < -3.4028234663852886e38 {
+    // IEEE 754 binary32 max finite value is (2 - 2^-23)*2^127 ~= 3.4028234663852886e38.
+    // Halfway to 2^128 (overflow threshold under round-to-nearest-even) is
+    // (2 - 2^-24)*2^127 = 3.4028235677973366e38 (exact in f64).
+    // Values in (FLT_MAX, halfway) such as "3.4028235e38" round to finite FLT_MAX;
+    // clamp before `as f32` to stay free of C float-cast UB.
+    let f32_halfway: f64 = 3.4028235677973366e38;
+    let f32_max: f64 = 3.4028234663852886e38;
+    if !json_is_finite_f64(v) || v >= f32_halfway || v <= -f32_halfway {
         json_set_error(st, "float out of range for f32");
         return false;
     }
-    let fv = v as f32;
+    var fv: f32 = 0.0;
+    if v > f32_max {
+        fv = f32_max as f32;
+    } else if v < -f32_max {
+        fv = (-f32_max) as f32;
+    } else {
+        fv = v as f32;
+    }
     if !(fv == fv) || !json_is_finite_f64(fv) {
         json_set_error(st, "float out of range for f32");
         return false;
@@ -731,35 +855,92 @@ fn json_read_val(r: json::Reader&, out: u8[..]&, st: JsonReadState&, p: i32) -> 
     return json_read_bounded_str(r, out, st);
 }
 
-fn json_read_val(r: json::Reader&, out: u8[..1]&, st: JsonReadState&, p: i32) -> bool    { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..2]&, st: JsonReadState&, p: i32) -> bool    { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..3]&, st: JsonReadState&, p: i32) -> bool    { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..4]&, st: JsonReadState&, p: i32) -> bool    { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..5]&, st: JsonReadState&, p: i32) -> bool    { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..6]&, st: JsonReadState&, p: i32) -> bool    { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..7]&, st: JsonReadState&, p: i32) -> bool    { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..8]&, st: JsonReadState&, p: i32) -> bool    { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..10]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..12]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..16]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..20]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..24]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..32]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..40]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..48]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..64]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..80]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..96]&, st: JsonReadState&, p: i32) -> bool   { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..128]&, st: JsonReadState&, p: i32) -> bool  { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..160]&, st: JsonReadState&, p: i32) -> bool  { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..192]&, st: JsonReadState&, p: i32) -> bool  { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..256]&, st: JsonReadState&, p: i32) -> bool  { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..384]&, st: JsonReadState&, p: i32) -> bool  { let _ = p; return json_read_bounded_str(r, out, st); }
-fn json_read_val(r: json::Reader&, out: u8[..512]&, st: JsonReadState&, p: i32) -> bool  { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..1]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..2]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..3]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..4]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..5]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..6]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..7]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..8]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..9]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..10]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..11]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..12]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..13]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..14]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..15]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..16]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..17]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..18]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..19]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..20]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..21]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..22]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..23]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..24]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..25]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..26]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..27]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..28]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..29]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..30]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..31]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..32]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..33]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..34]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..35]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..36]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..37]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..38]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..39]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..40]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..41]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..42]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..43]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..44]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..45]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..46]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..47]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..48]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..49]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..50]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..51]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..52]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..53]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..54]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..55]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..56]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..57]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..58]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..59]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..60]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..61]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..62]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..63]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..64]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..72]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..80]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..96]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..100]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..120]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..128]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..160]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..192]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..200]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..250]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..255]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..256]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..300]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..384]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..500]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..512]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..1000]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
 fn json_read_val(r: json::Reader&, out: u8[..1024]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
 fn json_read_val(r: json::Reader&, out: u8[..2048]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
 fn json_read_val(r: json::Reader&, out: u8[..4096]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
 fn json_read_val(r: json::Reader&, out: u8[..8192]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
+fn json_read_val(r: json::Reader&, out: u8[..16384]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_bounded_str(r, out, st); }
 
 // Rank 1: Disjoint generic containers (`T[>..]`, `T[>..<]`, `Nullable<T>`, `JsonEnum<E>`)
 recursive fn json_read_val<T>(r: json::Reader&, out: T[>..]&, st: JsonReadState&, p: i32) -> bool {
@@ -793,12 +974,34 @@ recursive fn json_read_val<T>(r: json::Reader&, out: T[>..]&, st: JsonReadState&
                 let elem_i = out.len - 1;
                 var empty_r = json::reader("");
                 let before = st.alloc_bytes;
+                let saved_err_len = st.err.len;
+                let saved_path_len = st.path.len;
+                let saved_seen_len = st.seen.len;
+                let saved_obj_depth = st.obj_depth;
+                let saved_ht_count = st.ht_count;
+                let saved_ht_min = st.ht_min_live;
+                let saved_next_obj = st.next_obj_id;
                 st.measure_only = true;
-                let _ = json_read(empty_r, out[elem_i], st);
+                let m_ok = json_read(empty_r, out[elem_i], st);
                 st.measure_only = false;
                 elem_sz = st.alloc_bytes - before;
                 st.alloc_bytes = before;
-                if elem_sz < 1 { elem_sz = 1; }
+                let custom_errored = (!m_ok) || (st.err.len > saved_err_len);
+                if saved_err_len == 0 { st.err.clear(); }
+                json_path_pop(st, saved_path_len);
+                if st.seen.len > saved_seen_len {
+                    st.seen.pop_n(st.seen.len - saved_seen_len);
+                }
+                st.obj_depth = saved_obj_depth;
+                st.ht_count = saved_ht_count;
+                st.ht_min_live = saved_ht_min;
+                st.next_obj_id = saved_next_obj;
+                if custom_errored {
+                    out[elem_i] = default<T>();
+                    if elem_sz < 64 { elem_sz = 64; }
+                } else if elem_sz < 1 {
+                    elem_sz = 1;
+                }
                 elem_measured = true;
                 if !json_charge_alloc(st, elem_sz) {
                     out.clear();
@@ -848,12 +1051,34 @@ recursive fn json_read_val<T>(r: json::Reader&, out: T[>..<]&, st: JsonReadState
                 let elem_i = out.len - 1;
                 var empty_r = json::reader("");
                 let before = st.alloc_bytes;
+                let saved_err_len = st.err.len;
+                let saved_path_len = st.path.len;
+                let saved_seen_len = st.seen.len;
+                let saved_obj_depth = st.obj_depth;
+                let saved_ht_count = st.ht_count;
+                let saved_ht_min = st.ht_min_live;
+                let saved_next_obj = st.next_obj_id;
                 st.measure_only = true;
-                let _ = json_read(empty_r, out[elem_i], st);
+                let m_ok = json_read(empty_r, out[elem_i], st);
                 st.measure_only = false;
                 elem_sz = st.alloc_bytes - before;
                 st.alloc_bytes = before;
-                if elem_sz < 1 { elem_sz = 1; }
+                let custom_errored = (!m_ok) || (st.err.len > saved_err_len);
+                if saved_err_len == 0 { st.err.clear(); }
+                json_path_pop(st, saved_path_len);
+                if st.seen.len > saved_seen_len {
+                    st.seen.pop_n(st.seen.len - saved_seen_len);
+                }
+                st.obj_depth = saved_obj_depth;
+                st.ht_count = saved_ht_count;
+                st.ht_min_live = saved_ht_min;
+                st.next_obj_id = saved_next_obj;
+                if custom_errored {
+                    out[elem_i] = default<T>();
+                    if elem_sz < 64 { elem_sz = 64; }
+                } else if elem_sz < 1 {
+                    elem_sz = 1;
+                }
                 elem_measured = true;
                 if !json_charge_alloc(st, elem_sz) {
                     out.clear();
@@ -972,57 +1197,101 @@ recursive fn json_read_struct<T>(r: json::Reader&, out: T&, st: JsonReadState&) 
         json_set_error(st, "expected object");
         return false;
     }
+    r.pos++;
     let base = st.seen.len;
-    let keys_base = st.seen_keys.len;
+    let obj_id = st.next_obj_id;
+    st.next_obj_id++;
+    st.obj_depth++;
     var field_count: i64 = 0;
     const for <N, A> in fields<T> {
         st.seen.push(false);
         field_count++;
     }
     var ok = true;
-    json::each_member(r) { key =>
-        if !ok {
-            json::skip(r);
-        } else {
-            var matched = false;
-            var fi: i64 = 0;
-            const for <N, A> in fields<T> {
-                if !matched && key == N {
-                    matched = true;
-                    if st.seen[base + fi] {
-                        let saved = json_path_push_field(st, N);
-                        json_set_error(st, "duplicate field");
-                        json_path_pop(st, saved);
-                        ok = false;
-                        json::skip(r);
-                    } else {
-                        st.seen[base + fi] = true;
-                        let saved = json_path_push_field(st, N);
-                        if !json_read(r, out.A, st) { ok = false; }
-                        json_path_pop(st, saved);
+    if json::peek(r) == '}' {
+        r.pos++;
+    } else {
+        loop {
+            if json::peek(r) != '"' {
+                json::fail(r, "expected a key");
+                ok = false;
+                break;
+            }
+            var matched_fi: i64 = -1;
+            var dup_unknown = false;
+            var dup_saved: i64 = 0;
+            {
+                st.key_scratch.clear();
+                let key = json::read_string(r, st.key_scratch);
+                if r.error.len > 0 {
+                    ok = false;
+                } else {
+                    var fi: i64 = 0;
+                    const for <N, A> in fields<T> {
+                        if matched_fi < 0 && key == N {
+                            matched_fi = fi;
+                        }
+                        fi++;
+                    }
+                    if matched_fi < 0 {
+                        if !json_seen_key_add(st, obj_id, key) {
+                            dup_saved = json_path_push_field(st, key);
+                            dup_unknown = true;
+                        }
                     }
                 }
-                fi++;
             }
-            if !matched {
-                if !json_seen_key_add(st, keys_base, key) {
-                    let saved = json_path_push_field(st, key);
-                    json_set_error(st, "duplicate field");
-                    json_path_pop(st, saved);
-                    ok = false;
+            if dup_unknown {
+                json_set_error(st, "duplicate field");
+                json_path_pop(st, dup_saved);
+                ok = false;
+            }
+            if !ok { break; }
+            if json::peek(r) != ':' {
+                json::fail(r, "expected ':'");
+                ok = false;
+                break;
+            }
+            r.pos++;
+            if matched_fi >= 0 {
+                var fi: i64 = 0;
+                const for <N, A> in fields<T> {
+                    if fi == matched_fi {
+                        if st.seen[base + fi] {
+                            let saved = json_path_push_field(st, N);
+                            json_set_error(st, "duplicate field");
+                            json_path_pop(st, saved);
+                            ok = false;
+                        } else {
+                            st.seen[base + fi] = true;
+                            let saved = json_path_push_field(st, N);
+                            if !json_read(r, out.A, st) { ok = false; }
+                            json_path_pop(st, saved);
+                        }
+                    }
+                    fi++;
                 }
+            } else {
                 json::skip(r);
+                if r.error.len > 0 { ok = false; }
             }
+            if !ok { break; }
+            let sep = json::peek(r);
+            if sep == ',' { r.pos++; continue; }
+            if sep == '}' { r.pos++; break; }
+            json::fail(r, "expected ',' or '}'");
+            ok = false;
+            break;
         }
-    };
-    json_seen_keys_pop(st, keys_base);
+    }
     if !ok {
-        st.seen.pop_n(field_count);
+        if r.error.len > 0 { json_set_reader_error(r, st); }
+        json_struct_exit(st, field_count);
         return false;
     }
     if r.error.len > 0 {
         json_set_reader_error(r, st);
-        st.seen.pop_n(field_count);
+        json_struct_exit(st, field_count);
         return false;
     }
     var check_i: i64 = 0;
@@ -1032,13 +1301,13 @@ recursive fn json_read_struct<T>(r: json::Reader&, out: T&, st: JsonReadState&) 
                 let saved = json_path_push_field(st, N);
                 json_set_error(st, "missing required field");
                 json_path_pop(st, saved);
-                st.seen.pop_n(field_count);
+                json_struct_exit(st, field_count);
                 return false;
             }
         }
         check_i++;
     }
-    st.seen.pop_n(field_count);
+    json_struct_exit(st, field_count);
     return true;
 }
 
@@ -1089,36 +1358,78 @@ recursive fn json_read_enum<E>(r: json::Reader&, out: E&, st: JsonReadState&) ->
         return false;
     }
     if ch == '{' {
+        r.pos++;
         var found = false;
         var ok = true;
         var count: i64 = 0;
-        json::each_member(r) { tag =>
-            count++;
-            if count > 1 {
-                json_set_error(st, "expected single-key object for enum");
-                ok = false;
-                json::skip(r);
-            } else if !ok {
-                json::skip(r);
-            } else {
+        if json::peek(r) == '}' {
+            r.pos++;
+        } else {
+            loop {
+                if json::peek(r) != '"' {
+                    json::fail(r, "expected a key");
+                    ok = false;
+                    break;
+                }
+                var matched_vi: i64 = -1;
+                {
+                    st.key_scratch.clear();
+                    let tag = json::read_string(r, st.key_scratch);
+                    if r.error.len > 0 {
+                        ok = false;
+                    } else {
+                        var vi: i64 = 0;
+                        const for <N, V> in variants<E> {
+                            if matched_vi < 0 && tag == N {
+                                matched_vi = vi;
+                            }
+                            vi++;
+                        }
+                    }
+                }
+                if !ok { break; }
+                if json::peek(r) != ':' {
+                    json::fail(r, "expected ':'");
+                    ok = false;
+                    break;
+                }
+                r.pos++;
+                count++;
+                if count > 1 {
+                    json_set_error(st, "expected single-key object for enum");
+                    ok = false;
+                    break;
+                }
+                if matched_vi < 0 {
+                    json_set_error(st, "unknown enum variant");
+                    ok = false;
+                    break;
+                }
+                found = true;
+                var vi: i64 = 0;
                 const for <N, V> in variants<E> {
-                    if !found && tag == N {
-                        found = true;
+                    if vi == matched_vi {
                         let saved = json_path_push_field(st, N);
                         var payload = V { .. };
                         if !json_read_struct(r, payload, st) { ok = false; }
                         else { out = payload; }
                         json_path_pop(st, saved);
                     }
+                    vi++;
                 }
-                if !found {
-                    json_set_error(st, "unknown enum variant");
-                    ok = false;
-                    json::skip(r);
-                }
+                if !ok { break; }
+                let sep = json::peek(r);
+                if sep == ',' { r.pos++; continue; }
+                if sep == '}' { r.pos++; break; }
+                json::fail(r, "expected ',' or '}'");
+                ok = false;
+                break;
             }
-        };
-        if !ok { return false; }
+        }
+        if !ok {
+            if r.error.len > 0 { json_set_reader_error(r, st); }
+            return false;
+        }
         if r.error.len > 0 { json_set_reader_error(r, st); return false; }
         if !found || count != 1 {
             json_set_error(st, "expected single-key object for enum");

@@ -312,5 +312,110 @@ fn main() {
         sagada::request_destroy(req);
     }
 
+    // 11. RFC 9112 §7.1.1 chunk extensions, trailer count/syntax cap, and HTTP/1.0 chunked keep-alive
+    {
+        // Valid chunk extensions (token + quoted-string with escape)
+        let req_ok = sagada::sagada_req_create();
+        var consumed: i64 = 0;
+        let rc_ok = sagada::sagada_req_feed_chunked(
+            req_ok, "5;ext=1;q=\"a\\\"b\"\r\nhello\r\n0\r\nX-Checksum: abc\r\n\r\n", 1024, consumed);
+        assert(rc_ok == 1);
+        var b_ok: u8[>..] = [];
+        sagada::sagada_req_body(req_ok, b_ok);
+        assert(b_ok[..] == "hello");
+        sagada::sagada_req_destroy(req_ok);
+
+        // Invalid chunk extension with CTL byte (5;\x01junk) -> -400
+        let req_ctl = sagada::sagada_req_create();
+        var bad_ext: u8[>..] = [];
+        bad_ext.append("5;");
+        bad_ext.push(1);
+        bad_ext.append("junk\r\nhello\r\n0\r\n\r\n");
+        let rc_ctl = sagada::sagada_req_feed_chunked(req_ctl, bad_ext[..], 1024, consumed);
+        assert(rc_ctl == -400);
+        sagada::sagada_req_destroy(req_ctl);
+
+        // Invalid chunk extension (unterminated quote / stray space) -> -400
+        let req_q = sagada::sagada_req_create();
+        assert(sagada::sagada_req_feed_chunked(req_q, "5;k=\"unterm\r\nhello\r\n0\r\n\r\n", 1024, consumed) == -400);
+        sagada::sagada_req_destroy(req_q);
+        let req_sp = sagada::sagada_req_create();
+        assert(sagada::sagada_req_feed_chunked(req_sp, "5;bad ext\r\nhello\r\n0\r\n\r\n", 1024, consumed) == -400);
+        sagada::sagada_req_destroy(req_sp);
+
+        // Malformed trailer line (no ':') -> -400
+        let req_mtr = sagada::sagada_req_create();
+        assert(sagada::sagada_req_feed_chunked(req_mtr, "0\r\nNotAHeader\r\n\r\n", 1024, consumed) == -400);
+        sagada::sagada_req_destroy(req_mtr);
+
+        // Excessive trailer lines (>100) -> -431
+        let req_tr = sagada::sagada_req_create();
+        var many_tr: u8[>..] = [];
+        many_tr.append("0\r\n");
+        for i in 120 {
+            many_tr.append("X-Tr: v\r\n");
+        }
+        many_tr.append("\r\n");
+        assert(sagada::sagada_req_feed_chunked(req_tr, many_tr[..], 1024, consumed) == -431);
+        sagada::sagada_req_destroy(req_tr);
+
+        // HTTP/1.0 with Transfer-Encoding: chunked + Connection: keep-alive -> keep_alive == false
+        let req_h10 = sagada::sagada_req_create();
+        let h10 = "POST /up HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert(sagada::sagada_req_parse_head(req_h10, h10, 64, 8192, 4096) > 0);
+        assert(sagada::sagada_req_is_chunked(req_h10));
+        assert(!sagada::sagada_req_keep_alive(req_h10));
+        sagada::sagada_req_destroy(req_h10);
+    }
+
+    // 12. Compact single-arena form cache stress + multipart cache invalidation on late header
+    {
+        // 100,000 tiny `a&a&...` form pairs must stay bounded and fast
+        var big_form: u8[>..] = [];
+        big_form.append("first=ok");
+        for _ in 100000 {
+            big_form.append("&a");
+        }
+        let req_f = sagada::test_req_new(sagada::METHOD_POST, "/form", big_form[..]);
+        let ctx_f = sagada::Context {
+            req: req_f,
+            router: sagada::Router { .. },
+            state: sagada::StateStore { .. },
+            metrics: sagada::ServerMetrics { .. },
+            crt: baguio::CoroRuntime { .. },
+            stream: baguio::IoReg { .. },
+            reader: baguio::BufReader { io: baguio::IoReg { .. }, handle: 0 },
+            writer: baguio::BufWriter { io: baguio::IoReg { .. }, handle: 0 },
+            cancel: baguio::CancellationToken { .. },
+            ..
+        };
+        let fv, fok = sagada::form_param(ctx_f, "first");
+        assert(fok && fv[..] == "ok");
+        sagada::request_destroy(req_f);
+
+        // Multipart cache invalidated when Content-Type header is added later
+        let mp_body = "--B\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nval\r\n--B--\r\n";
+        let req_m = sagada::test_req_new(sagada::METHOD_POST, "/mp", mp_body);
+        let ctx_m = sagada::Context {
+            req: req_m,
+            router: sagada::Router { .. },
+            state: sagada::StateStore { .. },
+            metrics: sagada::ServerMetrics { .. },
+            crt: baguio::CoroRuntime { .. },
+            stream: baguio::IoReg { .. },
+            reader: baguio::BufReader { io: baguio::IoReg { .. }, handle: 0 },
+            writer: baguio::BufWriter { io: baguio::IoReg { .. }, handle: 0 },
+            cancel: baguio::CancellationToken { .. },
+            ..
+        };
+        assert(sagada::multipart_count(ctx_m) == 0);
+        sagada::test_req_header(req_m, "Content-Type", "multipart/form-data; boundary=B");
+        assert(sagada::multipart_count(ctx_m) == 1);
+        let pn, pnok = sagada::multipart_name(ctx_m, 0);
+        let pd, pdok = sagada::multipart_data(ctx_m, 0);
+        assert(pnok && pdok && pn[..] == "k" && pd[..] == "val");
+        sagada::request_destroy(req_m);
+    }
+
     print("test_http_parser: ALL PASSED!\n");
 }

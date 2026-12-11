@@ -661,6 +661,11 @@ fn sagada_req_parse_head(req_h: u64, data: const u8[:],
     // RFC 9112 §6.3: reject messages containing both Content-Length and Transfer-Encoding.
     if has_cl && has_te { return -400; }
 
+    // RFC 9112 §6.3: HTTP/1.0 does not define chunked framing; do not keep connection alive.
+    if http_minor == 0 && is_chunked {
+        keep_alive = false;
+    }
+
     let content_length = if is_chunked { -1 } else if has_cl { cl_val } else { 0 };
     sagada_req_set_head_meta(req_h, method, http_minor, keep_alive, is_chunked,
                              expect_continue, content_length, target);
@@ -696,6 +701,87 @@ const HTTP_CHK_DATA_CR: i64  = 2;
 const HTTP_CHK_DATA_LF: i64  = 3;
 const HTTP_CHK_TRAILERS: i64 = 4;
 const HTTP_CHK_DONE: i64     = 5;
+const HTTP_MAX_TRAILERS: i64 = 100;
+
+fn http_is_tchar(c: u8) -> bool {
+    if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+        return true;
+    }
+    return c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+           c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
+           c == '`' || c == '|' || c == '~';
+}
+
+// RFC 9112 §7.1.1: chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+fn http_validate_chunk_ext(s: const u8[:]) -> bool {
+    var p: i64 = 0;
+    while p < s.len && (s[p] == ' ' || s[p] == '\t') { p += 1; }
+    while p < s.len {
+        if s[p] != ';' { return false; }
+        p += 1;
+        while p < s.len && (s[p] == ' ' || s[p] == '\t') { p += 1; }
+        let name_start = p;
+        while p < s.len && http_is_tchar(s[p]) { p += 1; }
+        if p == name_start { return false; }
+        while p < s.len && (s[p] == ' ' || s[p] == '\t') { p += 1; }
+        if p < s.len && s[p] == '=' {
+            p += 1;
+            while p < s.len && (s[p] == ' ' || s[p] == '\t') { p += 1; }
+            if p >= s.len { return false; }
+            if s[p] == '"' {
+                p += 1;
+                var closed = false;
+                while p < s.len {
+                    let ch = s[p];
+                    if ch == '\\' {
+                        p += 1;
+                        if p >= s.len { return false; }
+                        let esc = s[p];
+                        if esc != '\t' && (esc < 0x20 || esc == 0x7F) { return false; }
+                        p += 1;
+                    } else if ch == '"' {
+                        p += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        if ch != '\t' && (ch < 0x20 || ch == 0x7F) { return false; }
+                        p += 1;
+                    }
+                }
+                if !closed { return false; }
+            } else {
+                let val_start = p;
+                while p < s.len && http_is_tchar(s[p]) { p += 1; }
+                if p == val_start { return false; }
+            }
+            while p < s.len && (s[p] == ' ' || s[p] == '\t') { p += 1; }
+        }
+    }
+    return true;
+}
+
+// Validate RFC 9110 trailer field-line (`field-name ":" OWS field-value OWS`).
+fn http_validate_trailer_line(s: const u8[:]) -> bool {
+    var colon: i64 = -1;
+    var i: i64 = 0;
+    while i < s.len {
+        let ch = s[i];
+        if ch == '\r' { return false; }
+        if colon < 0 {
+            if ch == ':' {
+                colon = i;
+            } else if !http_is_tchar(ch) {
+                return false;
+            }
+        } else {
+            if ch != '\t' && (ch < 0x20 || ch == 0x7F) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return colon > 0;
+}
 
 fn sagada_req_feed_chunked(req_h: u64, data: const u8[:],
                            max_body_bytes: i64, consumed_out: i64&) -> i64 {
@@ -748,13 +834,15 @@ fn sagada_req_feed_chunked(req_h: u64, data: const u8[:],
                     digits += 1;
                     k += 1;
                 }
+                let ext_ok = http_validate_chunk_ext(line[k..llen]);
                 line.resize(0);
-                if digits == 0 {
+                if digits == 0 || !ext_ok {
                     sagada_req_chk_set(req_h, state, rem, line[..]);
                     consumed_out = i;
                     return -400;
                 }
                 if sz == 0 {
+                    rem = 0;
                     state = HTTP_CHK_TRAILERS;
                 } else {
                     let cur_body = sagada_req_body_len(req_h);
@@ -815,9 +903,23 @@ fn sagada_req_feed_chunked(req_h: u64, data: const u8[:],
                     return -400;
                 }
                 let llen = line.len - 1;
-                line.resize(0);
                 if llen == 0 {
+                    line.resize(0);
                     state = HTTP_CHK_DONE;
+                } else {
+                    let tr_ok = http_validate_trailer_line(line[..llen]);
+                    line.resize(0);
+                    if !tr_ok {
+                        sagada_req_chk_set(req_h, state, rem, line[..]);
+                        consumed_out = i;
+                        return -400;
+                    }
+                    rem += 1;
+                    if rem > HTTP_MAX_TRAILERS {
+                        sagada_req_chk_set(req_h, state, rem, line[..]);
+                        consumed_out = i;
+                        return -431;
+                    }
                 }
             } else {
                 if line.len > 4096 {

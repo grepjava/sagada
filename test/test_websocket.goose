@@ -316,10 +316,11 @@ fn test_ws_protocol_hardening_and_linear_perf() {
         var bad_codes: i64[8] = [999, 1004, 1005, 1006, 1015, 2999, 5000, 1016];
         for i in bad_codes.len {
             let dec = sagada::sagada_ws_decoder_create(1024);
+            var raw_c: u8[2] = [((bad_codes[i] >> 8) & 0xFF) as u8, (bad_codes[i] & 0xFF) as u8];
             var wire: u8[>..] = [];
-            sagada::sagada_ws_encode_close(bad_codes[i], "", true, 0x12345678, wire);
+            sagada::sagada_ws_encode_frame(sagada::WS_CLOSE, raw_c[..], true, true, 0x12345678, wire);
             sagada::sagada_ws_decoder_feed(dec, wire[..]);
-            assert(sagada::sagada_ws_decoder_poll(dec, code, plen) == sagada::WS_ERROR);
+            assert(sagada::sagada_ws_decoder_poll(dec, code, plen) == sagada::WS_ERROR && code == 1002);
             sagada::sagada_ws_decoder_destroy(dec);
         }
         // 1-byte close payload is invalid
@@ -372,13 +373,13 @@ fn test_ws_protocol_hardening_and_linear_perf() {
         assert(sagada::sagada_ws_decoder_poll(dec2, code, plen) == sagada::WS_ERROR);
         sagada::sagada_ws_decoder_destroy(dec2);
 
-        // UTF-16 surrogate U+D800 (0xED 0xA0 0x80) in close reason
+        // UTF-16 surrogate U+D800 (0xED 0xA0 0x80) in close reason -> 1007
         let dec3 = sagada::sagada_ws_decoder_create(1024);
-        var bad3: u8[3] = [0xED, 0xA0, 0x80];
+        var bad3: u8[5] = [0x03, 0xE8, 0xED, 0xA0, 0x80];
         var w3: u8[>..] = [];
-        sagada::sagada_ws_encode_close(1000, bad3[..], true, 0x33333333, w3);
+        sagada::sagada_ws_encode_frame(sagada::WS_CLOSE, bad3[..], true, true, 0x33333333, w3);
         sagada::sagada_ws_decoder_feed(dec3, w3[..]);
-        assert(sagada::sagada_ws_decoder_poll(dec3, code, plen) == sagada::WS_ERROR);
+        assert(sagada::sagada_ws_decoder_poll(dec3, code, plen) == sagada::WS_ERROR && code == 1007);
         sagada::sagada_ws_decoder_destroy(dec3);
 
         // Valid multi-byte UTF-8 ("é" = 0xC3 0xA9) split across two text fragments -> valid!
@@ -438,6 +439,63 @@ fn test_ws_protocol_hardening_and_linear_perf() {
         let elapsed_ms = sagada::sagada_unix_time_ms() - t0;
         assert(elapsed_ms < 2000);
         sagada::sagada_ws_decoder_destroy(dec);
+    }
+
+    // 6. Client decoder rejects masked server frames (1002); exact RFC 6455 error codes (1002/1007/1009)
+    {
+        // Client decoder rejects masked frame from server with 1002
+        let cli = sagada::sagada_ws_decoder_create_client(1024);
+        var masked_srv: u8[>..] = [];
+        sagada::sagada_ws_encode_frame(sagada::WS_TEXT, "oops", true, true, 0xAABBCCDD, masked_srv);
+        sagada::sagada_ws_decoder_feed(cli, masked_srv[..]);
+        assert(sagada::sagada_ws_decoder_poll(cli, code, plen) == sagada::WS_ERROR && code == 1002);
+        sagada::sagada_ws_decoder_destroy(cli);
+
+        // Oversized payload reports 1009 (Message Too Big)
+        let small = sagada::sagada_ws_decoder_create(4);
+        var big_w: u8[>..] = [];
+        sagada::sagada_ws_encode_frame(sagada::WS_BINARY, "12345", true, true, 0x11223344, big_w);
+        sagada::sagada_ws_decoder_feed(small, big_w[..]);
+        assert(sagada::sagada_ws_decoder_poll(small, code, plen) == sagada::WS_ERROR && code == 1009);
+        sagada::sagada_ws_decoder_destroy(small);
+
+        // Invalid UTF-8 in text frame reports 1007 (Invalid frame payload data)
+        let udec = sagada::sagada_ws_decoder_create(1024);
+        var bad_u: u8[2] = [0xC3, 0x28];
+        var uw: u8[>..] = [];
+        sagada::sagada_ws_encode_frame(sagada::WS_TEXT, bad_u[..], true, true, 0x55667788, uw);
+        sagada::sagada_ws_decoder_feed(udec, uw[..]);
+        assert(sagada::sagada_ws_decoder_poll(udec, code, plen) == sagada::WS_ERROR && code == 1007);
+        sagada::sagada_ws_decoder_destroy(udec);
+    }
+
+    // 7. Close encoder never emits wire-forbidden codes (1005/1006) and never splits UTF-8 at 123 bytes
+    {
+        // Wire-forbidden codes 1005 & 1006 produce empty 0-byte close frames that decode cleanly
+        var forbid: i64[3] = [1005, 1006, 1015];
+        for i in forbid.len {
+            let dec = sagada::sagada_ws_decoder_create_client(1024);
+            var w: u8[>..] = [];
+            sagada::sagada_ws_encode_close(forbid[i], "ignored", false, 0, w);
+            sagada::sagada_ws_decoder_feed(dec, w[..]);
+            assert(sagada::sagada_ws_decoder_poll(dec, code, plen) == sagada::WS_CLOSE);
+            assert(code == 1005 && plen == 0);
+            sagada::sagada_ws_decoder_destroy(dec);
+        }
+
+        // 70 x 2-byte UTF-8 "é" (0xC3 0xA9) = 140 bytes -> truncated to 122 bytes (61 full chars), valid UTF-8!
+        var long_utf8: u8[>..] = [];
+        for _ in 70 {
+            long_utf8.push(0xC3);
+            long_utf8.push(0xA9);
+        }
+        var cw: u8[>..] = [];
+        sagada::sagada_ws_encode_close(1000, long_utf8[..], false, 0, cw);
+        let cdec = sagada::sagada_ws_decoder_create_client(1024);
+        sagada::sagada_ws_decoder_feed(cdec, cw[..]);
+        assert(sagada::sagada_ws_decoder_poll(cdec, code, plen) == sagada::WS_CLOSE);
+        assert(code == 1000 && plen == 122);
+        sagada::sagada_ws_decoder_destroy(cdec);
     }
 }
 

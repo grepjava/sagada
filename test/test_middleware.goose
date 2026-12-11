@@ -238,7 +238,69 @@ fn main() {
         assert(vok && vary[..] == "Accept-Encoding, Origin");
         sagada::request_destroy(req_ex);
         sagada::response_destroy(rex);
+        // 7c. Single configured origin still emits `Vary: Origin` when Origin is absent or disallowed
+        let req_no_o = sagada::test_req_new(sagada::METHOD_GET, "/v", "");
+        let r_no_o = sagada::oneshot_req(app_ex, req_no_o, dispatch);
+        assert(sagada::resp_status(r_no_o) == 200);
+        let _, no_ao = sagada::resp_header(r_no_o, "Access-Control-Allow-Origin");
+        assert(!no_ao);
+        let v_no_o, v_no_ok = sagada::resp_header(r_no_o, "Vary");
+        assert(v_no_ok && v_no_o[..] == "Accept-Encoding, Origin");
+        sagada::request_destroy(req_no_o);
+        sagada::response_destroy(r_no_o);
+
+        let req_bad_o = sagada::test_req_new(sagada::METHOD_GET, "/v", "");
+        sagada::test_req_header(req_bad_o, "Origin", "https://evil.example");
+        let r_bad_o = sagada::oneshot_req(app_ex, req_bad_o, dispatch);
+        assert(sagada::resp_status(r_bad_o) == 200);
+        let _, bad_ao = sagada::resp_header(r_bad_o, "Access-Control-Allow-Origin");
+        assert(!bad_ao);
+        let v_bad_o, v_bad_ok = sagada::resp_header(r_bad_o, "Vary");
+        assert(v_bad_ok && v_bad_o[..] == "Accept-Encoding, Origin");
+        sagada::request_destroy(req_bad_o);
+        sagada::response_destroy(r_bad_o);
         sagada::router_destroy(app_ex);
+
+        // 7d. Multi-origin allowlist with credentials reflects exact matched origin + Vary: Origin
+        let app_multi = sagada::router_new();
+        let _ = sagada::get(app_multi, "/v", R_VARY);
+        sagada::layer_cors(app_multi, "https://a.example, https://b.example", "GET,POST", "Content-Type", "", true, 300);
+
+        let r_a_req = sagada::test_req_new(sagada::METHOD_GET, "/v", "");
+        sagada::test_req_header(r_a_req, "Origin", "https://b.example");
+        let r_a = sagada::oneshot_req(app_multi, r_a_req, dispatch);
+        let ao_b, ao_b_ok = sagada::resp_header(r_a, "Access-Control-Allow-Origin");
+        let ac_b, ac_b_ok = sagada::resp_header(r_a, "Access-Control-Allow-Credentials");
+        let va_b, va_b_ok = sagada::resp_header(r_a, "Vary");
+        assert(ao_b_ok && ao_b[..] == "https://b.example");
+        assert(ac_b_ok && ac_b[..] == "true");
+        assert(va_b_ok && va_b[..] == "Accept-Encoding, Origin");
+        sagada::request_destroy(r_a_req);
+        sagada::response_destroy(r_a);
+
+        let r_pf_req = sagada::test_req_new(sagada::METHOD_OPTIONS, "/v", "");
+        sagada::test_req_header(r_pf_req, "Origin", "https://a.example");
+        sagada::test_req_header(r_pf_req, "Access-Control-Request-Method", "POST");
+        let r_pf = sagada::oneshot_req(app_multi, r_pf_req, dispatch);
+        assert(sagada::resp_status(r_pf) == 204);
+        let ao_a, ao_a_ok = sagada::resp_header(r_pf, "Access-Control-Allow-Origin");
+        let ac_a, ac_a_ok = sagada::resp_header(r_pf, "Access-Control-Allow-Credentials");
+        assert(ao_a_ok && ao_a[..] == "https://a.example");
+        assert(ac_a_ok && ac_a[..] == "true");
+        sagada::request_destroy(r_pf_req);
+        sagada::response_destroy(r_pf);
+
+        let r_ev_req = sagada::test_req_new(sagada::METHOD_GET, "/v", "");
+        sagada::test_req_header(r_ev_req, "Origin", "https://evil.example");
+        let r_ev = sagada::oneshot_req(app_multi, r_ev_req, dispatch);
+        let _, ev_ao = sagada::resp_header(r_ev, "Access-Control-Allow-Origin");
+        let _, ev_ac = sagada::resp_header(r_ev, "Access-Control-Allow-Credentials");
+        let ev_v, ev_vok = sagada::resp_header(r_ev, "Vary");
+        assert(!ev_ao && !ev_ac);
+        assert(ev_vok && ev_v[..] == "Accept-Encoding, Origin");
+        sagada::request_destroy(r_ev_req);
+        sagada::response_destroy(r_ev);
+        sagada::router_destroy(app_multi);
     }
 
     print("test_middleware: ALL PASSED!\n");

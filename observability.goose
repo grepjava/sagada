@@ -188,42 +188,78 @@ fn sagada_w3c_format_traceparent(trace_id: const u8[:],
     return true;
 }
 
+const W3C_TRACESTATE_MAX_MEMBERS: i64 = 32;
+const W3C_TRACESTATE_MAX_BYTES: i64   = 512;
+
+fn w3c_tracestate_has_key(list: const u8[:], key: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < list.len {
+        let start = i;
+        while i < list.len && list[i] != ',' { i += 1; }
+        var eq = start;
+        while eq < i && list[eq] != '=' { eq += 1; }
+        if eq > start && eq < i && list[start..eq] == key {
+            return true;
+        }
+        if i < list.len && list[i] == ',' { i += 1; }
+    }
+    return false;
+}
+
+// Normalize a raw (possibly multi-header combined) W3C `tracestate` list:
+// strips OWS/empty elements, deduplicates keys (leftmost wins), and enforces
+// the W3C Trace Context Level 1 limits (<= 32 members and <= 512 bytes total,
+// dropping excess members from the right).
+fn w3c_tracestate_normalize(raw: const u8[:], out: u8[>..]&) {
+    let base = out.len;
+    var entries: i64 = 0;
+    var i: i64 = 0;
+    while i < raw.len && entries < W3C_TRACESTATE_MAX_MEMBERS {
+        while i < raw.len && (raw[i] == ',' || raw[i] == ' ' || raw[i] == '\t') {
+            i += 1;
+        }
+        let start = i;
+        while i < raw.len && raw[i] != ',' { i += 1; }
+        var end = i;
+        while end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t') { end -= 1; }
+        if end <= start { continue; }
+
+        var eq = start;
+        while eq < end && raw[eq] != '=' { eq += 1; }
+        if eq <= start || eq >= end { continue; }
+        let klen = eq - start;
+        let vlen = end - eq - 1;
+        if klen > 256 || vlen > 256 { continue; }
+        if w3c_tracestate_has_key(out[base..], raw[start..eq]) { continue; }
+
+        let cur_len = out.len - base;
+        let add_len = (if entries > 0 { 1 } else { 0 }) + (end - start);
+        if cur_len + add_len > W3C_TRACESTATE_MAX_BYTES {
+            break;
+        }
+        if entries > 0 { out.push(','); }
+        out.append(raw[start..end]);
+        entries += 1;
+    }
+}
+
 fn sagada_w3c_tracestate_upsert(existing: const u8[:],
                                 vendor_key: const u8[:],
                                 vendor_val: const u8[:],
                                 out: u8[>..]&) {
     if vendor_key.len <= 0 || vendor_val.len <= 0 {
-        if existing.len > 0 { out.append(existing); }
+        if existing.len > 0 { w3c_tracestate_normalize(existing, out); }
         return;
     }
-    out.append(vendor_key);
-    out.push('=');
-    out.append(vendor_val);
-
+    var combined: u8[>..] = [];
+    combined.append(vendor_key);
+    combined.push('=');
+    combined.append(vendor_val);
     if existing.len > 0 {
-        var entries: i64 = 1;
-        var i: i64 = 0;
-        while i < existing.len && entries < 32 {
-            while i < existing.len && (existing[i] == ',' || existing[i] == ' ' || existing[i] == '\t') {
-                i += 1;
-            }
-            let start = i;
-            while i < existing.len && existing[i] != ',' { i += 1; }
-            var end = i;
-            while end > start && (existing[end - 1] == ' ' || existing[end - 1] == '\t') { end -= 1; }
-            if end <= start { continue; }
-
-            var eq = start;
-            while eq < end && existing[eq] != '=' { eq += 1; }
-            if eq == end { continue; }
-            if existing[start..eq] == vendor_key {
-                continue;
-            }
-            out.push(',');
-            out.append(existing[start..end]);
-            entries += 1;
-        }
+        combined.push(',');
+        combined.append(existing);
     }
+    w3c_tracestate_normalize(combined[..], out);
 }
 
 // Parse W3C `traceparent` header -> (trace_id, parent_id, flags, ok).
@@ -266,8 +302,12 @@ fn w3c_apply_before(req_h: u64) {
     var flg: u8[>..] = [];
     var has_parent = false;
 
+    // W3C Trace Context §3.2.2.2: if multiple `traceparent` headers are received,
+    // ignore all of them and start a fresh trace.
+    let tp_count = sagada_req_header_count_for(req_h, "traceparent");
     var hdr: u8[>..] = [];
-    if sagada_req_header_get(req_h, "traceparent", hdr) &&
+    if tp_count == 1 &&
+       sagada_req_header_get(req_h, "traceparent", hdr) &&
        sagada_w3c_parse_traceparent(hdr[..], tid, pid, flg) {
         has_parent = true;
     } else {
@@ -297,16 +337,25 @@ fn w3c_apply_before(req_h: u64) {
     sagada_req_ext_set(req_h, "sagada.trace_flags", flg[..]);
     if has_parent {
         sagada_req_ext_set(req_h, "sagada.parent_span_id", pid[..]);
-    }
-
-    var ts: u8[>..] = [];
-    if sagada_req_header_get(req_h, "tracestate", ts) && ts.len > 0 {
-        var s: i64 = 0;
-        var e = ts.len;
-        while s < e && (ts[s] == ' ' || ts[s] == '\t') { s += 1; }
-        while e > s && (ts[e - 1] == ' ' || ts[e - 1] == '\t') { e -= 1; }
-        if e > s {
-            sagada_req_ext_set(req_h, "sagada.tracestate", ts[s..e]);
+        // W3C Trace Context §3.3.1: combine all `tracestate` headers in order
+        // and enforce the 32-member / 512-byte limits.
+        let ts_count = sagada_req_header_count_for(req_h, "tracestate");
+        if ts_count > 0 {
+            var raw_ts: u8[>..] = [];
+            var ti: i64 = 0;
+            while ti < ts_count {
+                var part: u8[>..] = [];
+                if sagada_req_header_get_at(req_h, "tracestate", ti, part) && part.len > 0 {
+                    if raw_ts.len > 0 { raw_ts.push(','); }
+                    raw_ts.append(part[..]);
+                }
+                ti += 1;
+            }
+            var norm_ts: u8[>..] = [];
+            w3c_tracestate_normalize(raw_ts[..], norm_ts);
+            if norm_ts.len > 0 {
+                sagada_req_ext_set(req_h, "sagada.tracestate", norm_ts[..]);
+            }
         }
     }
 }

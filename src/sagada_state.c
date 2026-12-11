@@ -636,7 +636,7 @@ bool sagada_bufbag_append(uint64_t bag_h, int64_t idx, sagada_bytes_t data) {
     if (data.len <= 0) return true;
     if (!data.data) return false;
     sg_buf_t *b = &bag->bufs[idx];
-    if (bag->offs[idx] > 0 && (bag->offs[idx] >= b->len || b->len + data.len + 1 > b->cap)) {
+    if (bag->offs[idx] > 0 && (bag->offs[idx] >= b->len || b->cap <= b->len || data.len > b->cap - b->len - 1)) {
         sg_bufbag_compact(bag, idx);
     }
     return sg_buf_append(b, data.data, data.len);

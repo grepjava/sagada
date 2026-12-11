@@ -133,6 +133,49 @@ struct I64Box {
     n: i64,
 }
 
+struct BoundedNine {
+    tag9: u8[..9],
+    uuid36: u8[..36],
+}
+
+// Custom type whose json_read overload intentionally does NOT know about `st.measure_only`
+struct HexByte {
+    val: u8 = 0,
+}
+
+fn sagada::json_write(out: u8[>..]&, v: const HexByte&) {
+    let hex = "0123456789abcdef";
+    out.push('"');
+    out.push(hex[(v.val >> 4) & 15]);
+    out.push(hex[v.val & 15]);
+    out.push('"');
+}
+
+fn sagada::json_read(r: json::Reader&, out: HexByte&, st: sagada::JsonReadState&) -> bool {
+    var tmp: u8[>..] = [];
+    let s = json::read_string(r, tmp);
+    if r.error.len > 0 || s.len != 2 {
+        sagada::json_set_error(st, "expected 2-char hex string");
+        return false;
+    }
+    var hi: i64 = -1;
+    var lo: i64 = -1;
+    if s[0] >= '0' && s[0] <= '9' { hi = s[0] - '0'; }
+    else if s[0] >= 'a' && s[0] <= 'f' { hi = s[0] - 'a' + 10; }
+    if s[1] >= '0' && s[1] <= '9' { lo = s[1] - '0'; }
+    else if s[1] >= 'a' && s[1] <= 'f' { lo = s[1] - 'a' + 10; }
+    if hi < 0 || lo < 0 {
+        sagada::json_set_error(st, "expected 2-char hex string");
+        return false;
+    }
+    out.val = ((hi << 4) | lo) as u8;
+    return true;
+}
+
+root struct HexBatch {
+    bytes: HexByte[>..],
+}
+
 const R_CREATE_ORDER: i64 = 1;
 const R_TINY_LIMIT: i64   = 3;
 const R_FLOATS: i64       = 4;
@@ -717,6 +760,88 @@ fn test_codec_security_and_edge_cases() {
         sagada::response_destroy(r_ok);
 
         sagada::router_destroy(app2);
+    }
+
+    // 9. O(N) hash-table duplicate-key check: 20,000 unique unknown keys in milliseconds
+    {
+        var big: u8[>..] = [];
+        big.append("{\"zip\":\"10001\"");
+        for i in 20000 {
+            big.append(",\"k");
+            format(big, i);
+            big.append("\":1");
+        }
+        big.push('}');
+        let t0 = sagada::sagada_unix_time_ms();
+        var addr = Address { .. };
+        assert(sagada::json_from_bytes(big[..], addr, err));
+        let elapsed_ms = sagada::sagada_unix_time_ms() - t0;
+        assert(addr.zip[..] == "10001");
+        assert(elapsed_ms < 2000);
+
+        // Now add a duplicate of the very first unknown key at the end -> rejected
+        var dup_big: u8[>..] = [];
+        dup_big.append(big[..big.len - 1]);
+        dup_big.append(",\"k0\":2}");
+        assert(!sagada::json_from_bytes(dup_big[..], addr, err));
+        assert(err[..] == "k0: duplicate field");
+    }
+
+    // 10. Escaped JSON object keys (`"\u0078"` == `"x"`): field match + duplicate detection
+    {
+        var addr = Address { .. };
+        // "\u007a\u0069\u0070" decodes to "zip"
+        assert(sagada::json_from_bytes("{\"\\u007a\\u0069\\u0070\":\"90210\"}", addr, err));
+        assert(addr.zip[..] == "90210");
+
+        // Escaped duplicate of known field -> rejected
+        assert(!sagada::json_from_bytes("{\"zip\":\"10001\",\"\\u007a\\u0069\\u0070\":\"10002\"}", addr, err));
+        assert(err[..] == "zip: duplicate field");
+
+        // Escaped duplicate of unknown field ("x" vs "\u0078") -> rejected
+        assert(!sagada::json_from_bytes("{\"x\":1,\"\\u0078\":2,\"zip\":\"10001\"}", addr, err));
+        assert(err[..] == "x: duplicate field");
+    }
+
+    // 11. Custom json_read overload (unaware of `measure_only`) preserves real error in arrays
+    {
+        var hb = HexBatch { .. };
+        assert(sagada::json_from_bytes("{\"bytes\":[\"0a\",\"ff\"]}", hb, err));
+        assert(hb.bytes.len == 2 && hb.bytes[0].val == 10 && hb.bytes[1].val == 255);
+
+        // Real error on element 0 must NOT be masked by the measure_only empty-reader probe
+        assert(!sagada::json_from_bytes("{\"bytes\":[\"zz\"]}", hb, err));
+        assert(err[..] == "bytes[0]: expected 2-char hex string");
+
+        // Real error on element 1
+        assert(!sagada::json_from_bytes("{\"bytes\":[\"0a\",123]}", hb, err));
+        assert(err[..] == "bytes[1]: expected 2-char hex string");
+    }
+
+    // 12. Standard shortest decimal for FLT_MAX (`3.4028235e38`) accepted for f32; overflow rejected
+    {
+        var fb = FloatBox { .. };
+        assert(sagada::json_from_bytes("{\"a\":3.4028235e38,\"b\":1.0}", fb, err));
+        assert((fb.a as f64) > 3.4028234e38);
+        assert(sagada::json_from_bytes("{\"a\":-3.4028235e38,\"b\":1.0}", fb, err));
+        assert((fb.a as f64) < -3.4028234e38);
+
+        // Strictly past round-to-nearest-even overflow threshold -> rejected
+        assert(!sagada::json_from_bytes("{\"a\":3.4028236e38,\"b\":1.0}", fb, err));
+        assert(err[..] == "a: float out of range for f32");
+        assert(!sagada::json_from_bytes("{\"a\":-3.4028236e38,\"b\":1.0}", fb, err));
+        assert(err[..] == "a: float out of range for f32");
+    }
+
+    // 13. Previously-missing `u8[..9]` and `u8[..36]` bounded strings round-trip cleanly
+    {
+        var b9 = BoundedNine { tag9: "123456789", uuid36: "550e8400-e29b-41d4-a716-446655440000" };
+        let enc = sagada::json_to_string(b9);
+        assert(enc[..] == "{\"tag9\":\"123456789\",\"uuid36\":\"550e8400-e29b-41d4-a716-446655440000\"}");
+        var out9 = BoundedNine { .. };
+        assert(sagada::json_from_bytes(enc[..], out9, err));
+        assert(out9.tag9[..] == "123456789");
+        assert(out9.uuid36[..] == "550e8400-e29b-41d4-a716-446655440000");
     }
 }
 

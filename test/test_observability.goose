@@ -422,5 +422,61 @@ fn main() {
     sagada::rufh_store_destroy(rufh);
     sagada::state_destroy(store);
 
+    // W3C Trace Context multi-header & size-limit regression tests
+    {
+        // 1. Multiple tracestate headers combined in order + W3C 32-member / 512-byte caps
+        let req1 = sagada::test_req_new(sagada::METHOD_GET, "/users/1", "");
+        sagada::test_req_header(req1, "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        sagada::test_req_header(req1, "tracestate", "rojo=00f067aa");
+        sagada::test_req_header(req1, "tracestate", "congo=t61rcWkgMzE");
+        sagada::w3c_apply_before(req1.handle);
+        var ts1: u8[>..] = [];
+        assert(sagada::sagada_req_ext_get(req1.handle, "sagada.tracestate", ts1));
+        assert(ts1[..] == "rojo=00f067aa,congo=t61rcWkgMzE");
+        sagada::request_destroy(req1);
+
+        // 2. Oversized tracestate (>32 members & >512 bytes) truncated to W3C limits
+        var huge_ts: u8[>..] = [];
+        for i in 60 {
+            if i > 0 { huge_ts.push(','); }
+            huge_ts.append("v");
+            format(huge_ts, i);
+            huge_ts.append("=0123456789abcdef");
+        }
+        let up = sagada::w3c_tracestate_upsert(huge_ts[..], "me", "val");
+        assert(up.len <= 512);
+        assert(bytes_contains(up[..], "me=val,v0=0123456789abcdef"));
+
+        // 40 tiny entries -> capped at 32 members
+        var many_ts: u8[>..] = [];
+        for i in 40 {
+            if i > 0 { many_ts.push(','); }
+            many_ts.append("k");
+            format(many_ts, i);
+            many_ts.append("=1");
+        }
+        let up32 = sagada::w3c_tracestate_upsert(many_ts[..], "top", "1");
+        var commas: i64 = 0;
+        for i in up32.len {
+            if up32[i] == ',' { commas += 1; }
+        }
+        assert(commas == 31 && up32.len <= 512);
+
+        // 3. Multiple traceparent headers -> ignored, fresh trace minted, incoming tracestate dropped
+        let req2 = sagada::test_req_new(sagada::METHOD_GET, "/users/2", "");
+        sagada::test_req_header(req2, "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        sagada::test_req_header(req2, "traceparent", "00-11111111111111111111111111111111-2222222222222222-01");
+        sagada::test_req_header(req2, "tracestate", "rojo=00f067aa");
+        sagada::w3c_apply_before(req2.handle);
+        var tid2: u8[>..] = [];
+        assert(sagada::sagada_req_ext_get(req2.handle, "sagada.trace_id", tid2));
+        assert(tid2.len == 32);
+        assert(tid2[..] != "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert(tid2[..] != "11111111111111111111111111111111");
+        var ts2: u8[>..] = [];
+        assert(!sagada::sagada_req_ext_get(req2.handle, "sagada.tracestate", ts2));
+        sagada::request_destroy(req2);
+    }
+
     print("test_observability: PASS (Prometheus /metrics + baguio PollHistogram + W3C traceparent/tracestate + JSON logs)\n");
 }
