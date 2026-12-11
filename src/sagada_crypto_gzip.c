@@ -11,6 +11,7 @@
 #include "sagada_internal.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -21,33 +22,37 @@ bool sg_random_bytes(uint8_t *out, size_t n) {
     return RAND_bytes(out, (int)n) == 1;
 }
 
-static pthread_once_t sg_hash_seed_once = PTHREAD_ONCE_INIT;
-static uint64_t       sg_hash_k0 = 0;
-static uint64_t       sg_hash_k1 = 0;
-static bool           sg_hash_seed_ok = false;
-
-static void sg_init_hash_seed(void) {
-    uint8_t buf[16];
-    if (sg_random_bytes(buf, sizeof(buf))) {
-        memcpy(&sg_hash_k0, buf, 8);
-        memcpy(&sg_hash_k1, buf + 8, 8);
-        if (sg_hash_k0 == 0 && sg_hash_k1 == 0) {
-            sg_hash_k0 = 0x736f6d6570736575ULL;
-        }
-        sg_hash_seed_ok = true;
-    }
-}
+static pthread_mutex_t sg_hash_seed_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int     sg_hash_seed_ready = 0;
+static uint64_t        sg_hash_k0 = 0;
+static uint64_t        sg_hash_k1 = 0;
 
 bool sagada_hash_seed(uint64_t *k0_out, uint64_t *k1_out) {
-    pthread_once(&sg_hash_seed_once, sg_init_hash_seed);
-    if (!sg_hash_seed_ok) {
-        if (k0_out) *k0_out = 0;
-        if (k1_out) *k1_out = 0;
-        return false;
+    if (atomic_load_explicit(&sg_hash_seed_ready, memory_order_acquire) == 1) {
+        if (k0_out) *k0_out = sg_hash_k0;
+        if (k1_out) *k1_out = sg_hash_k1;
+        return true;
     }
-    if (k0_out) *k0_out = sg_hash_k0;
-    if (k1_out) *k1_out = sg_hash_k1;
-    return true;
+    pthread_mutex_lock(&sg_hash_seed_mu);
+    bool ok = (atomic_load_explicit(&sg_hash_seed_ready, memory_order_relaxed) == 1);
+    if (!ok) {
+        uint8_t buf[16];
+        if (sg_random_bytes(buf, sizeof(buf))) {
+            memcpy(&sg_hash_k0, buf, 8);
+            memcpy(&sg_hash_k1, buf + 8, 8);
+            if (sg_hash_k0 == 0 && sg_hash_k1 == 0) {
+                sg_hash_k0 = 0x736f6d6570736575ULL;
+            }
+            atomic_store_explicit(&sg_hash_seed_ready, 1, memory_order_release);
+            ok = true;
+        }
+    }
+    uint64_t k0 = ok ? sg_hash_k0 : 0;
+    uint64_t k1 = ok ? sg_hash_k1 : 0;
+    pthread_mutex_unlock(&sg_hash_seed_mu);
+    if (k0_out) *k0_out = k0;
+    if (k1_out) *k1_out = k1;
+    return ok;
 }
 
 bool sagada_random_bytes(int64_t n, gs_rref out) {

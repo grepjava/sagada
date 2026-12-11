@@ -258,30 +258,19 @@ fn w3c_is_valid_tracestate_value(v: const u8[:]) -> bool {
     return v[v.len - 1] != ' ';
 }
 
-fn w3c_tracestate_has_key(list: const u8[:], key: const u8[:]) -> bool {
-    var i: i64 = 0;
-    while i < list.len {
-        let start = i;
-        while i < list.len && list[i] != ',' { i += 1; }
-        var eq = start;
-        while eq < i && list[eq] != '=' { eq += 1; }
-        if eq > start && eq < i && list[start..eq] == key {
-            return true;
-        }
-        if i < list.len && list[i] == ',' { i += 1; }
-    }
-    return false;
-}
-
 // Normalize a raw (possibly multi-header combined) W3C `tracestate` list:
 // strips OWS/empty elements, validates W3C key/value grammar, deduplicates keys
-// (leftmost wins), and enforces W3C Trace Context Level 1 limits (<= 32 members
-// and <= 512 bytes total, dropping excess members from the right).
+// (leftmost wins), caps at 32 members, and enforces the 512-byte limit per W3C
+// Trace Context Level 1 §3.3.1.4 (dropping >128-char members from the right first,
+// then remaining members from the right until <= 512 bytes).
 fn w3c_tracestate_normalize(raw: const u8[:], out: u8[>..]&) {
-    let base = out.len;
-    var entries: i64 = 0;
+    var starts: i64[32] = [0; 32];
+    var ends: i64[32] = [0; 32];
+    var eqs: i64[32] = [0; 32];
+    var keep: bool[32] = [false; 32];
+    var count: i64 = 0;
     var i: i64 = 0;
-    while i < raw.len && entries < W3C_TRACESTATE_MAX_MEMBERS {
+    while i < raw.len && count < W3C_TRACESTATE_MAX_MEMBERS {
         while i < raw.len && (raw[i] == ',' || raw[i] == ' ' || raw[i] == '\t') {
             i += 1;
         }
@@ -297,16 +286,66 @@ fn w3c_tracestate_normalize(raw: const u8[:], out: u8[>..]&) {
         let k = raw[start..eq];
         let v = raw[eq + 1..end];
         if !w3c_is_valid_tracestate_key(k) || !w3c_is_valid_tracestate_value(v) { continue; }
-        if w3c_tracestate_has_key(out[base..], k) { continue; }
 
-        let cur_len = out.len - base;
-        let add_len = (if entries > 0 { 1 } else { 0 }) + (end - start);
-        if cur_len + add_len > W3C_TRACESTATE_MAX_BYTES {
-            break;
+        var dup = false;
+        for j in count {
+            if raw[starts[j]..eqs[j]] == k {
+                dup = true;
+                break;
+            }
         }
-        if entries > 0 { out.push(','); }
-        out.append(raw[start..end]);
-        entries += 1;
+        if dup { continue; }
+
+        starts[count] = start;
+        ends[count] = end;
+        eqs[count] = eq;
+        keep[count] = true;
+        count += 1;
+    }
+
+    var total: i64 = 0;
+    var kept: i64 = 0;
+    for j in count {
+        if kept > 0 { total += 1; }
+        total += ends[j] - starts[j];
+        kept += 1;
+    }
+
+    // Pass 1 (W3C §3.3.1.4): if > 512 bytes, drop entries > 128 chars from the right first.
+    if total > W3C_TRACESTATE_MAX_BYTES {
+        var j = count - 1;
+        while j >= 0 && total > W3C_TRACESTATE_MAX_BYTES {
+            let mlen = ends[j] - starts[j];
+            if keep[j] && mlen > 128 {
+                keep[j] = false;
+                total -= mlen + (if kept > 1 { 1 } else { 0 });
+                kept -= 1;
+            }
+            j -= 1;
+        }
+    }
+
+    // Pass 2: if still > 512 bytes, drop remaining entries from the right.
+    if total > W3C_TRACESTATE_MAX_BYTES {
+        var j = count - 1;
+        while j >= 0 && total > W3C_TRACESTATE_MAX_BYTES {
+            if keep[j] {
+                let mlen = ends[j] - starts[j];
+                keep[j] = false;
+                total -= mlen + (if kept > 1 { 1 } else { 0 });
+                kept -= 1;
+            }
+            j -= 1;
+        }
+    }
+
+    var emitted: i64 = 0;
+    for j in count {
+        if keep[j] {
+            if emitted > 0 { out.push(','); }
+            out.append(raw[starts[j]..ends[j]]);
+            emitted += 1;
+        }
     }
 }
 

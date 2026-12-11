@@ -143,6 +143,20 @@ fn extract_query_check(ctx: Context) -> i64 {
     return STATUS_OK;
 }
 
+// Returns `(count, ok)` where `ok == false` signals query parameter cap overflow.
+fn query_count_checked(ctx: Context) -> i64, bool {
+    let n = sagada_req_query_count(ctx.req.handle);
+    if sagada_req_qcache_overflow(ctx.req.handle) { return 0, false; }
+    return n, true;
+}
+
+// Returns `(count, ok)` where `ok == false` signals query parameter cap overflow.
+fn query_param_count_checked(ctx: Context, key: const u8[:]) -> i64, bool {
+    let n = sagada_req_query_count_for(ctx.req.handle, key);
+    if sagada_req_qcache_overflow(ctx.req.handle) { return 0, false; }
+    return n, true;
+}
+
 // ============================================================================
 // Header, Auth & Cookie Extractors
 // ============================================================================
@@ -332,10 +346,7 @@ fn extract_json<T>(ctx: Context, max_body_bytes: i64, out: T&, err_out: u8[>..]&
         err_out.append(json::message(chk)[..]);
         return STATUS_BAD_REQUEST;
     }
-    if !json_from_bytes(body[..], out, err_out) {
-        return STATUS_UNPROCESSABLE_ENTITY;
-    }
-    return STATUS_OK;
+    return json_from_bytes_status(body[..], json_default_alloc_limit(body.len), out, err_out);
 }
 
 fn extract_json<T>(ctx: Context, out: T&, err_out: u8[>..]&) -> i64 {
@@ -365,10 +376,7 @@ fn extract_json_enum<E>(ctx: Context, max_body_bytes: i64, out: E&, err_out: u8[
         err_out.append(json::message(chk)[..]);
         return STATUS_BAD_REQUEST;
     }
-    if !json_enum_from_bytes(body[..], out, err_out) {
-        return STATUS_UNPROCESSABLE_ENTITY;
-    }
-    return STATUS_OK;
+    return json_enum_from_bytes_status(body[..], json_default_alloc_limit(body.len), out, err_out);
 }
 
 fn extract_json_enum<E>(ctx: Context, out: E&, err_out: u8[>..]&) -> i64 {
@@ -388,6 +396,10 @@ fn json_rejection(code: i64) -> Response {
     if code == STATUS_UNPROCESSABLE_ENTITY {
         return error_json(STATUS_UNPROCESSABLE_ENTITY,
                           "Failed to deserialize the JSON body into the target type");
+    }
+    if code == STATUS_INTERNAL_SERVER_ERROR {
+        return error_json(STATUS_INTERNAL_SERVER_ERROR,
+                          "Internal server error while decoding JSON");
     }
     return error_json(STATUS_BAD_REQUEST, "Failed to parse the request body as JSON");
 }
@@ -457,6 +469,13 @@ fn multipart_overflow(ctx: Context) -> bool {
 fn extract_multipart_check(ctx: Context) -> i64 {
     if multipart_overflow(ctx) { return STATUS_PAYLOAD_TOO_LARGE; }
     return STATUS_OK;
+}
+
+// Returns `(count, ok)` where `ok == false` signals multipart part cap overflow.
+fn multipart_count_checked(ctx: Context) -> i64, bool {
+    let n = sagada_req_multipart_count(ctx.req.handle);
+    if sagada_req_mcache_overflow(ctx.req.handle) { return 0, false; }
+    return n, true;
 }
 
 // ============================================================================

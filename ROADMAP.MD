@@ -64,8 +64,8 @@ Completed phases (Phases 0–10) are tracked in [PHASES.MD](PHASES.MD). This doc
 - [x] **`json_read<T>(r: json::Reader&, out: T&, st: JsonReadState&) -> bool` / `json_from_bytes<T>(data: const u8[:], out: T&, err_out: u8[>..]&) -> bool`** (plus `json_from_bytes_limited<T>`): Generic streaming deserializer built on Goose stdlib `json::Reader` (`each_member`, `each_element`, `skip`).
 - [x] **Supported types**:
   - Primitives: `bool`, `i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64` (with strict integer range checks), `f32`/`f64` (rejecting non-finite `±Inf`/`NaN` overflow).
-  - Strings: `u8[>..]`, `u8[>..<]`, `u8[..]` (runtime-bounded — initialize with `= [..N]`), common static-capacity `u8[..N]` (`1..8192`) with capacity checks, and `const u8[:]` on write.
-  - Collections: `T[>..]`, `T[>..<]`, and fixed-size `T[N]` (including `u8[N]` as a JSON byte array `[0, 1, ...]`, with exact length validation).
+  - Strings: `u8[>..]`, `u8[>..<]`, `u8[..]` (runtime-bounded — initialize with `= [..N]`), common static-capacity `u8[..N]` (`1..64` plus common sizes up to `16384`), `JsonStr<u8[..K]>` for any arbitrary capacity `K`, and `const u8[:]` on write.
+  - Collections: `T[>..]`, `T[>..<]`, fixed-size `T[N]`, common `u8[N]` byte arrays (`1..64`, `96`, `128`, `192`, `256`, `384`, `512`, `768`, `1024`, `2048`, `4096`), and `JsonBytes<u8[N]>` for any arbitrary length `N`. *(Note: unlisted bare `u8[..K]` / `u8[N]` capacities now fail at compile time with a diagnostic pointing to `JsonStr<...>` / `JsonBytes<...>` instead of silently serializing as integer arrays.)*
   - Compound types: nested `struct`s, `root struct`s, and externally tagged `enum`s (`"Unit"` / `{"Variant": {...}}`) via `json_write_enum`/`json_read_enum`, inline `JsonEnum<E>`, or 1-line custom `sagada::json_write` / `sagada::json_read` overloads.
   - Explicit nullability via `enum Nullable<T> { Null, Some { value: T } }` (with `nullable_null`, `nullable_some`, `nullable_is_null`, `nullable_is_some`).
 

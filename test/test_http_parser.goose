@@ -4,10 +4,28 @@ import std;
 import baguio from "../../baguio";
 import sagada from "..";
 
-const R_OVF_FORM: i64  = 1;
-const R_OVF_QUERY: i64 = 2;
+const R_OVF_FORM: i64     = 1;
+const R_OVF_QUERY: i64    = 2;
+const R_OVF_MP: i64       = 3;
+const R_OVF_FORM_400: i64 = 4;
+const R_OVF_NOOP: i64     = 5;
+const MW_OVF_BEFORE: i64  = 10;
+const MW_OVF_AFTER: i64   = 11;
+
+fn ovf_mw(ctx: sagada::Context, mw_id: i64, phase: i64, res: sagada::Response) -> sagada::Response {
+    if mw_id == MW_OVF_BEFORE && phase == sagada::MW_BEFORE {
+        let _ = sagada::state_incr(ctx.state, "mw_before_ran", 1);
+        return sagada::mw_continue();
+    }
+    if mw_id == MW_OVF_AFTER && phase == sagada::MW_AFTER {
+        let _, _ = sagada::form_param(ctx, "late");
+        return res;
+    }
+    return res;
+}
 
 fn ovf_dispatch(ctx: sagada::Context) -> sagada::Response {
+    let _ = sagada::state_incr(ctx.state, "handler_ran", 1);
     match sagada::handler_id(ctx) {
         R_OVF_FORM => {
             let v, ok = sagada::form_param(ctx, "late");
@@ -19,6 +37,15 @@ fn ovf_dispatch(ctx: sagada::Context) -> sagada::Response {
             if ok { return sagada::text(v[..]); }
             return sagada::text("missing");
         },
+        R_OVF_MP => {
+            return sagada::text(str(sagada::multipart_count(ctx)));
+        },
+        R_OVF_FORM_400 => {
+            let v, ok = sagada::form_param(ctx, "late");
+            if ok { return sagada::text(v[..]); }
+            return sagada::bad_request("missing late");
+        },
+        R_OVF_NOOP => sagada::text("ok"),
         _ => sagada::not_found("nope"),
     }
 }
@@ -417,27 +444,35 @@ fn main() {
         assert(sagada::extract_form_check(ctx_f) == sagada::STATUS_PAYLOAD_TOO_LARGE);
         sagada::request_destroy(req_f);
 
-        // Through full HTTP router dispatch: >65,536 form or query entries return HTTP 413,
-        // while exact 65,536 entries succeed and preserve `late=yes`.
+        // Through full HTTP router dispatch: >65,536 query/form/multipart entries are rejected
+        // with HTTP 413 BEFORE custom middleware or route handlers ever run!
+        let ovf_st = sagada::state_new();
+        sagada::state_set_i64(ovf_st, "handler_ran", 0);
+        sagada::state_set_i64(ovf_st, "mw_before_ran", 0);
         let app_ovf = sagada::router_new();
+        sagada::with_state(app_ovf, ovf_st);
         let _ = sagada::post(app_ovf, "/form", R_OVF_FORM);
+        let _ = sagada::post(app_ovf, "/form400", R_OVF_FORM_400);
         let _ = sagada::get(app_ovf, "/query", R_OVF_QUERY);
+        let _ = sagada::post(app_ovf, "/mp", R_OVF_MP);
+        let r_noop = sagada::post(app_ovf, "/after_mw", R_OVF_NOOP);
+        sagada::route_layer_middleware(app_ovf, r_noop, MW_OVF_AFTER);
+        sagada::layer_middleware(app_ovf, MW_OVF_BEFORE);
 
-        let r_ovf_f = sagada::test_request(app_ovf, sagada::METHOD_POST, "/form", big_form[..], ovf_dispatch);
+        // 12a. Form overflow (with Content-Type: application/x-www-form-urlencoded): 413, handler & MW_BEFORE never run
+        let req_f_ct = sagada::test_req_new(sagada::METHOD_POST, "/form", big_form[..]);
+        sagada::test_req_header(req_f_ct, "Content-Type", "application/x-www-form-urlencoded");
+        let r_ovf_f = sagada::oneshot_req(app_ovf, req_f_ct, ovf_dispatch, ovf_mw);
         assert(sagada::resp_status(r_ovf_f) == 413);
+        sagada::request_destroy(req_f_ct);
         sagada::response_destroy(r_ovf_f);
 
-        // Exact 65,536 pairs: 65,535 `a&` + `late=yes` -> 200 OK with "yes"
-        var max_form: u8[>..] = [];
-        for _ in 65535 {
-            max_form.append("a&");
-        }
-        max_form.append("late=yes");
-        let r_ok_f = sagada::test_request(app_ovf, sagada::METHOD_POST, "/form", max_form[..], ovf_dispatch);
-        assert(sagada::resp_status(r_ok_f) == 200 && sagada::resp_body(r_ok_f)[..] == "yes");
-        sagada::response_destroy(r_ok_f);
+        // 12b. Form overflow without Content-Type: also 413 before handler runs
+        let r_ovf_f2 = sagada::test_request(app_ovf, sagada::METHOD_POST, "/form", big_form[..], ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_ovf_f2) == 413);
+        sagada::response_destroy(r_ovf_f2);
 
-        // >65,536 query params -> query_count == -1, query_overflow == true, HTTP 413
+        // 12c. Query overflow: query_count stays >= 0 (0), checked APIs report ok==false, router returns 413 pre-handler
         var big_q: u8[>..] = [];
         big_q.append("/query?");
         for _ in 65536 {
@@ -457,15 +492,66 @@ fn main() {
             cancel: baguio::CancellationToken { .. },
             ..
         };
-        assert(sagada::query_count(ctx_q) == -1);
+        assert(sagada::query_count(ctx_q) == 0);
+        let qn, qnok = sagada::query_count_checked(ctx_q);
+        assert(!qnok && qn == 0);
+        let qk, qkok = sagada::query_param_count_checked(ctx_q, "a");
+        assert(!qkok && qk == 0);
         assert(sagada::query_overflow(ctx_q));
         assert(sagada::extract_query_check(ctx_q) == sagada::STATUS_PAYLOAD_TOO_LARGE);
         sagada::request_destroy(req_q);
 
-        let r_ovf_q = sagada::test_request(app_ovf, sagada::METHOD_GET, big_q[..], "", ovf_dispatch);
+        let r_ovf_q = sagada::test_request(app_ovf, sagada::METHOD_GET, big_q[..], "", ovf_dispatch, ovf_mw);
         assert(sagada::resp_status(r_ovf_q) == 413);
         sagada::response_destroy(r_ovf_q);
+
+        // 12d. Multipart overflow (>65,536 parts): rejected with 413 pre-handler
+        var big_mp: u8[>..] = [];
+        for _ in 65537 {
+            big_mp.append("--B\n\n\n\n");
+        }
+        big_mp.append("--B--\n");
+        let req_mp_ovf = sagada::test_req_new(sagada::METHOD_POST, "/mp", big_mp[..]);
+        sagada::test_req_header(req_mp_ovf, "Content-Type", "multipart/form-data; boundary=B");
+        let r_ovf_mp = sagada::oneshot_req(app_ovf, req_mp_ovf, ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_ovf_mp) == 413);
+        sagada::request_destroy(req_mp_ovf);
+        sagada::response_destroy(r_ovf_mp);
+
+        // Verify NONE of the 4 overflowed requests above ever executed the handler or MW_BEFORE!
+        let h_ran, h_ok = sagada::state_get_i64(ovf_st, "handler_ran");
+        let m_ran, m_ok = sagada::state_get_i64(ovf_st, "mw_before_ran");
+        assert(h_ok && h_ran == 0);
+        assert(m_ok && m_ran == 0);
+
+        // 12e. Safety net: even with non-form Content-Type (`text/plain`), if a handler returns 400
+        //      after calling `form_param`, OR custom `MW_AFTER` calls `form_param`, response becomes 413!
+        let req_tp400 = sagada::test_req_new(sagada::METHOD_POST, "/form400", big_form[..]);
+        sagada::test_req_header(req_tp400, "Content-Type", "text/plain");
+        let r_tp400 = sagada::oneshot_req(app_ovf, req_tp400, ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_tp400) == 413);
+        sagada::request_destroy(req_tp400);
+        sagada::response_destroy(r_tp400);
+
+        let req_mwa = sagada::test_req_new(sagada::METHOD_POST, "/after_mw", big_form[..]);
+        sagada::test_req_header(req_mwa, "Content-Type", "text/plain");
+        let r_mwa = sagada::oneshot_req(app_ovf, req_mwa, ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_mwa) == 413);
+        sagada::request_destroy(req_mwa);
+        sagada::response_destroy(r_mwa);
+
+        // 12f. Exact 65,536 pairs: 65,535 `a&` + `late=yes` -> 200 OK with "yes"
+        var max_form: u8[>..] = [];
+        for _ in 65535 {
+            max_form.append("a&");
+        }
+        max_form.append("late=yes");
+        let r_ok_f = sagada::test_request(app_ovf, sagada::METHOD_POST, "/form", max_form[..], ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_ok_f) == 200 && sagada::resp_body(r_ok_f)[..] == "yes");
+        sagada::response_destroy(r_ok_f);
+
         sagada::router_destroy(app_ovf);
+        sagada::state_destroy(ovf_st);
 
         // Multipart cache invalidated when Content-Type header is added later
         let mp_body = "--B\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nval\r\n--B--\r\n";

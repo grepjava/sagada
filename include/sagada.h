@@ -130,6 +130,7 @@ bool     sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_byte
                                 sagada_bytes_t ct, int64_t data_off, int64_t data_len);
 bool     sagada_req_mcache_overflow(uint64_t req_h);
 bool     sagada_req_any_cache_overflow(uint64_t req_h);
+bool     sagada_req_check_param_limits(uint64_t req_h);
 int64_t  sagada_req_mcache_count(uint64_t req_h);
 bool     sagada_req_mcache_name(uint64_t req_h, int64_t idx, gs_rref out);
 bool     sagada_req_mcache_filename(uint64_t req_h, int64_t idx, gs_rref out);

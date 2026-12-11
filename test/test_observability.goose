@@ -499,6 +499,30 @@ fn main() {
         assert(sagada::w3c_tracestate_upsert(base_ts, "good", "bad\r\n")[..] == base_ts);
         assert(sagada::w3c_tracestate_upsert(base_ts, "good-k_1*2/3", "v1")[..] == "good-k_1*2/3=v1,ok_k=val ue,1t@sys=ok2");
         assert(sagada::w3c_tracestate_upsert(base_ts, "9tenant@sys_1", "v2")[..] == "9tenant@sys_1=v2,ok_k=val ue,1t@sys=ok2");
+
+        // 5. W3C Trace Context Level 1 §3.3.1.4 truncation: >128-char entries dropped from right BEFORE short entries
+        var w3c_ts: u8[>..] = [];
+        w3c_ts.append("a=1,long1=");
+        for _ in 180 { w3c_ts.push('x'); }
+        w3c_ts.append(",mid=");
+        for _ in 180 { w3c_ts.push('y'); }
+        w3c_ts.append(",long2=");
+        for _ in 180 { w3c_ts.push('z'); }
+        w3c_ts.append(",short_tail=ok");
+        // Total > 512 bytes: dropping `long2` (>128 chars, rightmost long entry) drops total <= 512,
+        // preserving `short_tail=ok` to the right!
+        let req4 = sagada::test_req_new(sagada::METHOD_GET, "/users/4", "");
+        sagada::test_req_header(req4, "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        sagada::test_req_header(req4, "tracestate", w3c_ts[..]);
+        sagada::w3c_apply_before(req4.handle);
+        var ts4: u8[>..] = [];
+        assert(sagada::sagada_req_ext_get(req4.handle, "sagada.tracestate", ts4));
+        assert(ts4.len <= 512);
+        assert(bytes_contains(ts4[..], "a=1,long1="));
+        assert(bytes_contains(ts4[..], ",mid="));
+        assert(!bytes_contains(ts4[..], "long2="));
+        assert(bytes_contains(ts4[..], ",short_tail=ok"));
+        sagada::request_destroy(req4);
     }
 
     print("test_observability: PASS (Prometheus /metrics + baguio PollHistogram + W3C traceparent/tracestate + JSON logs)\n");

@@ -1052,6 +1052,30 @@ int main(void) {
         assert((hk0 | hk1) != 0);
         assert(sagada_hash_seed(&hk0_b, &hk1_b));
         assert(hk0 == hk0_b && hk1 == hk1_b);
+
+        /* Pre-handler parameter cap check: exact 65536 passes, 65537 fails closed */
+        size_t qcap_sz = 65536 * 2 + 16;
+        uint8_t *qbuf = (uint8_t *)malloc(qcap_sz);
+        assert(qbuf != NULL);
+        size_t qpos = 0;
+        qbuf[qpos++] = '/';
+        qbuf[qpos++] = '?';
+        for (int i = 0; i < 65536; i++) {
+            if (i > 0) qbuf[qpos++] = '&';
+            qbuf[qpos++] = 'a';
+        }
+        uint64_t rlim = sagada_req_create();
+        sagada_req_init_direct(rlim, SAGADA_METHOD_GET, (sagada_bytes_t){qbuf, (int64_t)qpos}, sb(""));
+        assert(sagada_req_check_param_limits(rlim));
+        assert(!sagada_req_qcache_overflow(rlim));
+        qbuf[qpos++] = '&';
+        qbuf[qpos++] = 'b';
+        sagada_req_init_direct(rlim, SAGADA_METHOD_GET, (sagada_bytes_t){qbuf, (int64_t)qpos}, sb(""));
+        assert(!sagada_req_check_param_limits(rlim));
+        assert(sagada_req_qcache_overflow(rlim));
+        assert(sagada_req_any_cache_overflow(rlim));
+        sagada_req_destroy(rlim);
+        free(qbuf);
     }
     test_concurrent_router_and_state();
     test_crypto_gzip_engine();

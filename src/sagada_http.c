@@ -564,6 +564,210 @@ bool sagada_req_any_cache_overflow(uint64_t req_h) {
     return r->query_overflow || r->form_overflow || r->mp_overflow;
 }
 
+static bool sg_kv_exceeds_cap(const uint8_t *data, int64_t len) {
+    /* Shortest possible >65,536 non-empty '&'-separated entries is "a&a&...&a" (2*cap + 1 bytes). */
+    if (!data || len < (SAGADA_MAX_CACHE_ENTRIES * 2 + 1)) return false;
+    int64_t count = 0;
+    int64_t i = 0;
+    while (i < len) {
+        int64_t amp = i;
+        while (amp < len && data[amp] != '&') amp++;
+        if (amp > i) {
+            count++;
+            if (count > SAGADA_MAX_CACHE_ENTRIES) return true;
+        }
+        i = amp + 1;
+    }
+    return false;
+}
+
+static int64_t sg_find_bytes_in(const uint8_t *hay, int64_t hlen, int64_t start,
+                                const uint8_t *needle, int64_t nlen) {
+    if (nlen <= 0 || start < 0 || start > hlen - nlen) return -1;
+    const uint8_t *p = hay + start;
+    int64_t rem = hlen - start;
+    while (rem >= nlen) {
+        const uint8_t *hit = (const uint8_t *)memchr(p, needle[0], (size_t)(rem - nlen + 1));
+        if (!hit) return -1;
+        if (nlen == 1 || memcmp(hit + 1, needle + 1, (size_t)(nlen - 1)) == 0) {
+            return (int64_t)(hit - hay);
+        }
+        rem -= (int64_t)(hit - p) + 1;
+        p = hit + 1;
+    }
+    return -1;
+}
+
+static bool sg_extract_ct_boundary(const uint8_t *ct, int64_t ct_len,
+                                   const uint8_t **bnd_out, int64_t *blen_out) {
+    int64_t i = 0;
+    while (i < ct_len) {
+        while (i < ct_len && (ct[i] == ';' || ct[i] == ' ' || ct[i] == '\t')) i++;
+        int64_t ks = i;
+        while (i < ct_len && ct[i] != '=' && ct[i] != ';') i++;
+        int64_t ke = i;
+        while (ke > ks && (ct[ke - 1] == ' ' || ct[ke - 1] == '\t')) ke--;
+        if (i < ct_len && ct[i] == '=') {
+            i++;
+            while (i < ct_len && (ct[i] == ' ' || ct[i] == '\t')) i++;
+            const uint8_t *vs = NULL;
+            int64_t vlen = 0;
+            if (i < ct_len && ct[i] == '"') {
+                i++;
+                int64_t start = i;
+                while (i < ct_len && ct[i] != '"') i++;
+                vs = ct + start;
+                vlen = i - start;
+                if (i < ct_len && ct[i] == '"') i++;
+            } else {
+                int64_t start = i;
+                while (i < ct_len && ct[i] != ';') i++;
+                int64_t ve = i;
+                while (ve > start && (ct[ve - 1] == ' ' || ct[ve - 1] == '\t')) ve--;
+                vs = ct + start;
+                vlen = ve - start;
+            }
+            if (sg_ieq(ct + ks, ke - ks, (const uint8_t *)"boundary", 8)) {
+                *bnd_out = vs;
+                *blen_out = vlen;
+                return vlen > 0;
+            }
+        }
+        while (i < ct_len && ct[i] != ';') i++;
+    }
+    return false;
+}
+
+static bool sg_mp_exceeds_cap(const uint8_t *body, int64_t blen,
+                              const uint8_t *bnd, int64_t bnd_len) {
+    if (!body || !bnd || bnd_len <= 0 || bnd_len > 1024 * 1024) return false;
+    int64_t dlen = bnd_len + 2;
+    /* Shortest possible valid part is "--<bnd>\n\n\n" -> dlen + 3 bytes before next delim. */
+    if (blen < (SAGADA_MAX_CACHE_ENTRIES + 1) * (dlen + 3)) return false;
+
+    uint8_t stack_delim[260];
+    uint8_t *delim = (dlen <= (int64_t)sizeof(stack_delim))
+                         ? stack_delim
+                         : (uint8_t *)malloc((size_t)dlen);
+    if (!delim) return true; /* fail closed on OOM */
+    delim[0] = '-';
+    delim[1] = '-';
+    memcpy(delim + 2, bnd, (size_t)bnd_len);
+
+    int64_t count = 0;
+    bool overflow = false;
+    int64_t pos = sg_find_bytes_in(body, blen, 0, delim, dlen);
+    while (pos >= 0) {
+        pos += dlen;
+        if (pos + 2 <= blen && body[pos] == '-' && body[pos + 1] == '-') break;
+        if (pos + 2 <= blen && body[pos] == '\r' && body[pos + 1] == '\n') pos += 2;
+        else if (pos < blen && body[pos] == '\n') pos += 1;
+        else break;
+
+        int64_t next = sg_find_bytes_in(body, blen, pos, delim, dlen);
+        if (next < 0) break;
+
+        int64_t part_end = next;
+        if (part_end >= pos + 2 && body[part_end - 2] == '\r' && body[part_end - 1] == '\n') {
+            part_end -= 2;
+        } else if (part_end >= pos + 1 && body[part_end - 1] == '\n') {
+            part_end -= 1;
+        }
+
+        bool has_hsep = false;
+        for (int64_t k = pos; k < part_end; k++) {
+            if (k + 3 < part_end && body[k] == '\r' && body[k + 1] == '\n' &&
+                body[k + 2] == '\r' && body[k + 3] == '\n') {
+                has_hsep = true;
+                break;
+            }
+            if (k + 1 < part_end && body[k] == '\n' && body[k + 1] == '\n') {
+                has_hsep = true;
+                break;
+            }
+        }
+        if (has_hsep) {
+            count++;
+            if (count > SAGADA_MAX_CACHE_ENTRIES) {
+                overflow = true;
+                break;
+            }
+        }
+        pos = next;
+    }
+
+    if (delim != stack_delim) free(delim);
+    return overflow;
+}
+
+/* Pre-handler parameter cap check: returns true if within limits, false if any
+ * query / form / multipart parameter count exceeds SAGADA_MAX_CACHE_ENTRIES. */
+bool sagada_req_check_param_limits(uint64_t req_h) {
+    if (!req_h) return true;
+    sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    if (r->query_overflow || r->form_overflow || r->mp_overflow) return false;
+
+    if (!r->query_parsed && r->raw_query.len >= (SAGADA_MAX_CACHE_ENTRIES * 2 + 1)) {
+        if (sg_kv_exceeds_cap(r->raw_query.data, r->raw_query.len)) {
+            r->query_overflow = true;
+            r->query_parsed   = true;
+            sg_kv_cache_clear(&r->query_cache);
+            return false;
+        }
+    }
+
+    if (r->body.len >= (SAGADA_MAX_CACHE_ENTRIES * 2 + 1)) {
+        const uint8_t *ct = NULL;
+        int64_t ct_len = 0;
+        for (int64_t i = 0; i < r->headers.len; i++) {
+            if (sg_ieq(r->headers.items[i].key.data, r->headers.items[i].key.len,
+                       (const uint8_t *)"content-type", 12)) {
+                ct = r->headers.items[i].val.data;
+                ct_len = r->headers.items[i].val.len;
+                break;
+            }
+        }
+        if (!ct) {
+            /* No Content-Type header: guard against form-encoded bodies sent without CT. */
+            if (!r->form_parsed && sg_kv_exceeds_cap(r->body.data, r->body.len)) {
+                r->form_overflow = true;
+                r->form_parsed   = true;
+                sg_kv_cache_clear(&r->form_cache);
+                return false;
+            }
+        } else {
+            int64_t ms = 0;
+            while (ms < ct_len && (ct[ms] == ' ' || ct[ms] == '\t')) ms++;
+            int64_t me = ms;
+            while (me < ct_len && ct[me] != ';') me++;
+            while (me > ms && (ct[me - 1] == ' ' || ct[me - 1] == '\t')) me--;
+
+            if (!r->form_parsed &&
+                sg_ieq(ct + ms, me - ms, (const uint8_t *)"application/x-www-form-urlencoded", 33)) {
+                if (sg_kv_exceeds_cap(r->body.data, r->body.len)) {
+                    r->form_overflow = true;
+                    r->form_parsed   = true;
+                    sg_kv_cache_clear(&r->form_cache);
+                    return false;
+                }
+            }
+            if (!r->mp_parsed) {
+                const uint8_t *bnd = NULL;
+                int64_t bnd_len = 0;
+                if (sg_extract_ct_boundary(ct, ct_len, &bnd, &bnd_len)) {
+                    if (sg_mp_exceeds_cap(r->body.data, r->body.len, bnd, bnd_len)) {
+                        r->mp_overflow = true;
+                        r->mp_parsed   = true;
+                        sg_mp_cache_clear(&r->mp_cache);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int64_t sagada_req_mcache_count(uint64_t req_h) {
     return req_h ? ((sg_request_t *)(uintptr_t)req_h)->mp_cache.len : 0;
 }

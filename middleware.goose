@@ -246,6 +246,18 @@ fn mw_run_builtin_after(ctx: Context, kind: i64,
 // If short_circuit_response.handle == 0, all layers passed and entered_count == count.
 // If short_circuit_response.handle != 0, layer `entered_count` short-circuited;
 // outer layers [entered_count-1..0] should still unwind in AFTER phase!
+fn mw_swap_param_overflow_413(res_in: Response) -> Response {
+    if res_in.handle == 0 { return res_in; }
+    if sagada_resp_status(res_in.handle) == STATUS_PAYLOAD_TOO_LARGE {
+        return res_in;
+    }
+    let was_head = sagada_resp_is_head_only(res_in.handle);
+    response_destroy(res_in);
+    let r = payload_too_large("Too many request parameters");
+    if was_head { sagada_resp_set_head_only(r.handle, true); }
+    return r;
+}
+
 fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
     let rh = ctx.router.handle;
     let count = sagada_router_layer_count(rh, route_id);
@@ -256,6 +268,7 @@ fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
     var s2: u8[>..] = [];
     var s3: u8[>..] = [];
     var s4: u8[>..] = [];
+    var param_checked = false;
     for i in count {
         s1.resize(0);
         s2.resize(0);
@@ -263,6 +276,13 @@ fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
         s4.resize(0);
         let kind = sagada_router_layer_snapshot(rh, route_id, i, p_i64, p_u64, p_bool, s1, s2, s3, s4);
         if kind == LAYER_CUSTOM {
+            // Enforce query/form/multipart parameter cap BEFORE custom middleware or handlers run.
+            if !param_checked {
+                param_checked = true;
+                if !sagada_req_check_param_limits(ctx.req.handle) {
+                    return payload_too_large("Too many request parameters"), i;
+                }
+            }
             let res = M(ctx, p_i64, MW_BEFORE, mw_continue());
             if res.handle != 0 {
                 return res, i;
@@ -274,6 +294,11 @@ fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
             }
         }
     }
+    if !param_checked {
+        if !sagada_req_check_param_limits(ctx.req.handle) {
+            return payload_too_large("Too many request parameters"), count;
+        }
+    }
     return mw_continue(), count;
 }
 
@@ -282,16 +307,10 @@ fn run_layers_after<M>(ctx: Context, route_id: i64, entered_count: i64,
                        res_in: Response, elapsed_us: i64) -> Response {
     let rh = ctx.router.handle;
     var res = res_in;
-    // Fail closed with 413 if query/form/multipart parameter extraction exceeded the entry cap,
-    // unless the handler already rejected the request with 400 or 413.
+    // Safety net: fail closed uniformly with 413 if a handler triggered parameter overflow
+    // (e.g. calling form_param on a request with a non-form Content-Type).
     if res.handle != 0 && sagada_req_any_cache_overflow(ctx.req.handle) {
-        let st = sagada_resp_status(res.handle);
-        if st != STATUS_PAYLOAD_TOO_LARGE && st != STATUS_BAD_REQUEST {
-            let was_head = sagada_resp_is_head_only(res.handle);
-            response_destroy(res);
-            res = payload_too_large("Too many request parameters");
-            if was_head { sagada_resp_set_head_only(res.handle, true); }
-        }
+        res = mw_swap_param_overflow_413(res);
     }
     var p_i64: i64 = 0;
     var p_u64: u64 = 0;
@@ -309,6 +328,9 @@ fn run_layers_after<M>(ctx: Context, route_id: i64, entered_count: i64,
         let kind = sagada_router_layer_snapshot(rh, route_id, i, p_i64, p_u64, p_bool, s1, s2, s3, s4);
         if kind == LAYER_CUSTOM {
             res = M(ctx, p_i64, MW_AFTER, res);
+            if res.handle != 0 && sagada_req_any_cache_overflow(ctx.req.handle) {
+                res = mw_swap_param_overflow_413(res);
+            }
         } else if kind > 0 {
             mw_run_builtin_after(ctx, kind, p_i64, p_u64, p_bool, s1[..], s2[..], s4[..], res, elapsed_us);
         }

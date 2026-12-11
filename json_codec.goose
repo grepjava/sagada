@@ -10,9 +10,10 @@
 //     plus common larger sizes up to `16384`, `JsonStr<u8[..K]>` for ANY
 //     arbitrary capacity K, and (on write) `const u8[:]`
 //   - Collections: `T[>..]`, `T[>..<]`, fixed-size `T[N]`, `u8[N]` for common
-//     byte-array sizes (`1..64`, `128`, `256`, `512`), and `JsonBytes<u8[N]>`
-//     for ANY arbitrary fixed byte-array length N (unlisted bare `u8[..K]` or
-//     `u8[N]` fail at compile time with a clear `const assert` diagnostic)
+//     byte-array sizes (`1..64`, `96`, `128`, `192`, `256`, `384`, `512`, `768`,
+//     `1024`, `2048`, `4096`), and `JsonBytes<u8[N]>` for ANY arbitrary fixed
+//     byte-array length N (unlisted bare `u8[..K]` or `u8[N]` fail at compile
+//     time with a clear `const assert` diagnostic)
 //   - Nullability: `Nullable<T>` (`Null` <-> `null`, `Some { value }` <-> value)
 //   - Structs (including nested structs and `root struct`s):
 //       * Missing fields with a written default (`has_default`) keep their default
@@ -116,6 +117,7 @@ root struct JsonReadState {
     alloc_bytes: i64 = 0,
     max_alloc_bytes: i64 = 0,
     measure_only: bool = false,
+    internal_error: bool = false,
 }
 
 // Priority tag for Goose overload ranking:
@@ -172,7 +174,20 @@ fn json_path_push_hex_esc(st: JsonReadState&, b: u8, unicode: bool) {
 // messages never contain raw NUL, newlines, quotes, or malformed UTF-8.
 fn json_path_push_field_escaped(st: JsonReadState&, name: const u8[:]) -> i64 {
     let saved = st.path.len;
-    if saved > 0 {
+    var needs_bracket = name.len == 0;
+    if !needs_bracket {
+        for j in name.len {
+            let c = name[j];
+            if c == '.' || c == '[' || c == ']' {
+                needs_bracket = true;
+                break;
+            }
+        }
+    }
+    if needs_bracket {
+        st.path.push('[');
+        st.path.push('"');
+    } else if saved > 0 {
         st.path.push('.');
     }
     let limit = if name.len > 128 { 128 } else { name.len };
@@ -236,6 +251,10 @@ fn json_path_push_field_escaped(st: JsonReadState&, name: const u8[:]) -> i64 {
     if name.len > 128 {
         st.path.push('.'); st.path.push('.'); st.path.push('.');
     }
+    if needs_bracket {
+        st.path.push('"');
+        st.path.push(']');
+    }
     return saved;
 }
 
@@ -297,6 +316,7 @@ fn json_ensure_hash_seed(st: JsonReadState&) -> bool {
     var k0: u64 = 0;
     var k1: u64 = 0;
     if !sagada_hash_seed(k0, k1) {
+        st.internal_error = true;
         json_set_error(st, "failed to initialize hash seed");
         return false;
     }
@@ -798,9 +818,16 @@ fn json_write_val(out: u8[>..]&, v: const u8[61]&, p: i32) { let _ = p; json_wri
 fn json_write_val(out: u8[>..]&, v: const u8[62]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
 fn json_write_val(out: u8[>..]&, v: const u8[63]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
 fn json_write_val(out: u8[>..]&, v: const u8[64]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[96]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
 fn json_write_val(out: u8[>..]&, v: const u8[128]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[192]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
 fn json_write_val(out: u8[>..]&, v: const u8[256]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[384]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
 fn json_write_val(out: u8[>..]&, v: const u8[512]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[768]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[1024]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[2048]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
+fn json_write_val(out: u8[>..]&, v: const u8[4096]&, p: i32) { let _ = p; json_write_byte_arr(out, v[..]); }
 
 // Rank 1: Disjoint generic containers (`T[>..]`, `T[>..<]`, `Nullable<T>`, `JsonEnum<E>`)
 recursive fn json_write_val<T>(out: u8[>..]&, v: const T[>..]&, p: i32) {
@@ -1236,12 +1263,12 @@ fn json_read_val(r: json::Reader&, out: u8[>..]&, st: JsonReadState&, p: i32) ->
 fn json_read_val(r: json::Reader&, out: u8[>..<]&, st: JsonReadState&, p: i32) -> bool {
     let _ = p;
     if st.measure_only { st.alloc_bytes += 24; return true; }
+    out.clear();
     st.scratch.clear();
     let s = json::read_string(r, st.scratch);
     if r.error.len > 0 { json_set_reader_error(r, st); return false; }
     if !json_charge_alloc(st, s.len) { return false; }
-    out.clear();
-    for i in s.len { out.push(s[i]); }
+    out.append(s);
     return true;
 }
 
@@ -1454,9 +1481,16 @@ fn json_read_val(r: json::Reader&, out: u8[61]&, st: JsonReadState&, p: i32) -> 
 fn json_read_val(r: json::Reader&, out: u8[62]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
 fn json_read_val(r: json::Reader&, out: u8[63]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
 fn json_read_val(r: json::Reader&, out: u8[64]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
+fn json_read_val(r: json::Reader&, out: u8[96]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
 fn json_read_val(r: json::Reader&, out: u8[128]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
+fn json_read_val(r: json::Reader&, out: u8[192]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
 fn json_read_val(r: json::Reader&, out: u8[256]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
+fn json_read_val(r: json::Reader&, out: u8[384]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
 fn json_read_val(r: json::Reader&, out: u8[512]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
+fn json_read_val(r: json::Reader&, out: u8[768]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
+fn json_read_val(r: json::Reader&, out: u8[1024]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
+fn json_read_val(r: json::Reader&, out: u8[2048]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
+fn json_read_val(r: json::Reader&, out: u8[4096]&, st: JsonReadState&, p: i32) -> bool { let _ = p; return json_read_byte_arr(r, out[..], st); }
 
 // Rank 1: Disjoint generic containers (`T[>..]`, `T[>..<]`, `Nullable<T>`, `JsonEnum<E>`)
 recursive fn json_read_val<T>(r: json::Reader&, out: T[>..]&, st: JsonReadState&, p: i32) -> bool {
@@ -1976,8 +2010,8 @@ recursive fn json_read<T>(r: json::Reader&, out: T&, st: JsonReadState&) -> bool
     return json_read_val(r, out, st, JSON_PRIO);
 }
 
-// Convenience top-level deserializers from JSON bytes (`const u8[:]`).
-fn json_from_bytes_limited<T>(data: const u8[:], max_alloc_bytes: i64, out: T&, err_out: u8[>..]&) -> bool {
+// Top-level deserializers returning HTTP status (200 OK, 422 schema/budget error, 500 internal error).
+fn json_from_bytes_status<T>(data: const u8[:], max_alloc_bytes: i64, out: T&, err_out: u8[>..]&) -> i64 {
     err_out.clear();
     var r = json::reader(data);
     var st = JsonReadState { max_alloc_bytes: max_alloc_bytes, .. };
@@ -1987,20 +2021,26 @@ fn json_from_bytes_limited<T>(data: const u8[:], max_alloc_bytes: i64, out: T&, 
         } else {
             err_out.append(json::message(r)[..]);
         }
-        return false;
+        if st.internal_error { return STATUS_INTERNAL_SERVER_ERROR; }
+        return STATUS_UNPROCESSABLE_ENTITY;
     }
     if !json::finish(r) {
         err_out.append(json::message(r)[..]);
-        return false;
+        return STATUS_UNPROCESSABLE_ENTITY;
     }
-    return true;
+    return STATUS_OK;
+}
+
+// Convenience top-level deserializers from JSON bytes (`const u8[:]`).
+fn json_from_bytes_limited<T>(data: const u8[:], max_alloc_bytes: i64, out: T&, err_out: u8[>..]&) -> bool {
+    return json_from_bytes_status(data, max_alloc_bytes, out, err_out) == STATUS_OK;
 }
 
 fn json_from_bytes<T>(data: const u8[:], out: T&, err_out: u8[>..]&) -> bool {
     return json_from_bytes_limited(data, json_default_alloc_limit(data.len), out, err_out);
 }
 
-fn json_enum_from_bytes_limited<E>(data: const u8[:], max_alloc_bytes: i64, out: E&, err_out: u8[>..]&) -> bool {
+fn json_enum_from_bytes_status<E>(data: const u8[:], max_alloc_bytes: i64, out: E&, err_out: u8[>..]&) -> i64 {
     err_out.clear();
     var r = json::reader(data);
     var st = JsonReadState { max_alloc_bytes: max_alloc_bytes, .. };
@@ -2010,13 +2050,18 @@ fn json_enum_from_bytes_limited<E>(data: const u8[:], max_alloc_bytes: i64, out:
         } else {
             err_out.append(json::message(r)[..]);
         }
-        return false;
+        if st.internal_error { return STATUS_INTERNAL_SERVER_ERROR; }
+        return STATUS_UNPROCESSABLE_ENTITY;
     }
     if !json::finish(r) {
         err_out.append(json::message(r)[..]);
-        return false;
+        return STATUS_UNPROCESSABLE_ENTITY;
     }
-    return true;
+    return STATUS_OK;
+}
+
+fn json_enum_from_bytes_limited<E>(data: const u8[:], max_alloc_bytes: i64, out: E&, err_out: u8[>..]&) -> bool {
+    return json_enum_from_bytes_status(data, max_alloc_bytes, out, err_out) == STATUS_OK;
 }
 
 fn json_enum_from_bytes<E>(data: const u8[:], out: E&, err_out: u8[>..]&) -> bool {

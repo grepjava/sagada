@@ -148,6 +148,16 @@ root struct NestedAddrBatch {
     rows: Address[>..],
 }
 
+root struct ShrinkableBox {
+    text: u8[>..<],
+    nums: i32[>..<],
+}
+
+struct LargeFixedBytes {
+    b96: u8[96],
+    b1024: u8[1024],
+}
+
 // Custom type whose json_read overload intentionally does NOT know about `st.measure_only`
 struct HexByte {
     val: u8 = 0,
@@ -978,6 +988,44 @@ fn test_codec_security_and_edge_cases() {
         parent_dup.append("}],\"p_unk\":2}");
         assert(!sagada::json_from_bytes(parent_dup[..], nb, err));
         assert(err[..] == "p_unk: duplicate field");
+    }
+
+    // 18. Shrinkable `u8[>..<]` / `i32[>..<]` fields, `u8[96]` / `u8[1024]`,
+    //     dotted/empty duplicate unknown keys, and `json_rejection(500)`
+    {
+        var sb = ShrinkableBox { .. };
+        assert(sagada::json_from_bytes("{\"text\":\"hello stack\",\"nums\":[10,20,30]}", sb, err));
+        assert(sb.text[..] == "hello stack");
+        assert(sb.nums.len == 3 && sb.nums[0] == 10 && sb.nums[2] == 30);
+        let sb_out = sagada::json_to_string(sb);
+        assert(sb_out[..] == "{\"text\":\"hello stack\",\"nums\":[10,20,30]}");
+
+        var lfb = LargeFixedBytes { .. };
+        lfb.b96[0] = 11;
+        lfb.b96[95] = 96;
+        lfb.b1024[0] = 22;
+        lfb.b1024[1023] = 254;
+        let lfb_enc = sagada::json_to_string(lfb);
+        var lfb_dec = LargeFixedBytes { .. };
+        assert(sagada::json_from_bytes(lfb_enc[..], lfb_dec, err));
+        assert(lfb_dec.b96[0] == 11 && lfb_dec.b96[95] == 96);
+        assert(lfb_dec.b1024[0] == 22 && lfb_dec.b1024[1023] == 254);
+
+        // Duplicate unknown key containing '.' or empty is bracket-quoted to avoid nested-path ambiguity
+        var addr = Address { .. };
+        assert(!sagada::json_from_bytes("{\"a.b\":1,\"a.b\":2,\"zip\":\"10001\"}", addr, err));
+        assert(err[..] == "[\"a.b\"]: duplicate field");
+        assert(!sagada::json_from_bytes("{\"\":1,\"\":2,\"zip\":\"10001\"}", addr, err));
+        assert(err[..] == "[\"\"]: duplicate field");
+
+        var env = UserEnvelope { .. };
+        assert(!sagada::json_from_bytes("{\"user\":{\"a.b\":1,\"a.b\":2,\"zip\":\"10001\"}}", env, err));
+        assert(err[..] == "user[\"a.b\"]: duplicate field");
+
+        // json_rejection(500) returns HTTP 500
+        let r500 = sagada::json_rejection(sagada::STATUS_INTERNAL_SERVER_ERROR);
+        assert(sagada::resp_status(r500) == 500);
+        sagada::response_destroy(r500);
     }
 }
 

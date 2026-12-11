@@ -161,6 +161,7 @@ extern fn sagada_req_mcache_push(req_h: u64, name: const u8[:], filename: const 
                                  ct: const u8[:], data_off: i64, data_len: i64) -> bool;
 extern fn sagada_req_mcache_overflow(req_h: u64) -> bool;
 extern fn sagada_req_any_cache_overflow(req_h: u64) -> bool;
+extern fn sagada_req_check_param_limits(req_h: u64) -> bool;
 extern fn sagada_req_mcache_count(req_h: u64) -> i64;
 extern fn sagada_req_mcache_name(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
 extern fn sagada_req_mcache_filename(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
@@ -1015,7 +1016,6 @@ fn http_ensure_form_cache(req_h: u64) {
 fn sagada_req_query_count(req_h: u64) -> i64 {
     if req_h == 0 { return 0; }
     http_ensure_query_cache(req_h);
-    if sagada_req_qcache_overflow(req_h) { return -1; }
     return sagada_req_qcache_count(req_h);
 }
 
@@ -1231,7 +1231,6 @@ fn http_ensure_multipart_cache(req_h: u64) {
 fn sagada_req_multipart_count(req_h: u64) -> i64 {
     if req_h == 0 { return 0; }
     http_ensure_multipart_cache(req_h);
-    if sagada_req_mcache_overflow(req_h) { return -1; }
     return sagada_req_mcache_count(req_h);
 }
 
