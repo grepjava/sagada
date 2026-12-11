@@ -2148,3 +2148,99 @@ fn serve_h3_with_shutdown<W>(router: Router, tls_cfg: TlsConfig, addr: const u8[
     baguio::wait_cancelled_blocking(srv.cancel);
     stop_server(srv, tids[..]);
 }
+
+
+// ============================================================================
+// Unified Transport BindSpec & Overloaded `start` / `serve` API
+// ============================================================================
+
+enum BindSpec {
+    Tcp  { addr: u8[..256], port: i64 },
+    Unix { path: u8[..256] },
+    H2c  { addr: u8[..256], port: i64 },
+    Tls  { addr: u8[..256], port: i64, tls: TlsConfig },
+    H3   { addr: u8[..256], port: i64, tls: TlsConfig },
+}
+
+fn bind_copy_str(src: const u8[:]) -> u8[..256] {
+    var out: u8[..256] = [];
+    assert(src.len <= 256);
+    out.append(src);
+    return out;
+}
+
+fn bind_tcp(addr: const u8[:], port: i64) -> BindSpec {
+    return BindSpec.Tcp { addr: bind_copy_str(addr), port: port };
+}
+
+fn bind_tcp(addr: const u8[>..], port: i64) -> BindSpec {
+    return bind_tcp(addr[..], port);
+}
+
+fn bind_unix(path: const u8[:]) -> BindSpec {
+    return BindSpec.Unix { path: bind_copy_str(path) };
+}
+
+fn bind_unix(path: const u8[>..]) -> BindSpec {
+    return bind_unix(path[..]);
+}
+
+fn bind_h2c(addr: const u8[:], port: i64) -> BindSpec {
+    return BindSpec.H2c { addr: bind_copy_str(addr), port: port };
+}
+
+fn bind_h2c(addr: const u8[>..], port: i64) -> BindSpec {
+    return bind_h2c(addr[..], port);
+}
+
+fn bind_tls(addr: const u8[:], port: i64, tls: TlsConfig) -> BindSpec {
+    return BindSpec.Tls { addr: bind_copy_str(addr), port: port, tls: tls };
+}
+
+fn bind_tls(addr: const u8[>..], port: i64, tls: TlsConfig) -> BindSpec {
+    return bind_tls(addr[..], port, tls);
+}
+
+fn bind_h3(addr: const u8[:], port: i64, tls: TlsConfig) -> BindSpec {
+    return BindSpec.H3 { addr: bind_copy_str(addr), port: port, tls: tls };
+}
+
+fn bind_h3(addr: const u8[>..], port: i64, tls: TlsConfig) -> BindSpec {
+    return bind_h3(addr[..], port, tls);
+}
+
+// Start a background server for any transport described by `BindSpec`.
+fn start<W>(router: Router, spec: BindSpec, cfg: ServerConfig,
+            shutdown_tok: baguio::CancellationToken) -> ServerHandle, i64[>..] {
+    match spec {
+        Tcp t  => { return start_server(router, t.addr[..], t.port, cfg, shutdown_tok, W); },
+        Unix u => { return start_unix_server(router, u.path[..], cfg, shutdown_tok, W); },
+        H2c h  => { return start_h2c_server(router, h.addr[..], h.port, cfg, shutdown_tok, W); },
+        Tls t  => { return start_tls_server(router, t.tls, t.addr[..], t.port, cfg, shutdown_tok, W); },
+        H3 q   => { return start_h3_server(router, q.tls, q.addr[..], q.port, cfg, shutdown_tok, W); },
+    }
+}
+
+fn start<W>(router: Router, spec: BindSpec, cfg: ServerConfig) -> ServerHandle, i64[>..] {
+    return start(router, spec, cfg, baguio::CancellationToken { handle: 0 }, W);
+}
+
+// Blocking `serve` for any `BindSpec` with graceful shutdown via `CancellationToken`.
+fn serve<W>(router: Router, spec: BindSpec, cfg: ServerConfig,
+            shutdown_tok: baguio::CancellationToken) {
+    let srv, tids = start(router, spec, cfg, shutdown_tok, W);
+    baguio::wait_cancelled_blocking(srv.cancel);
+    stop_server(srv, tids[..]);
+}
+
+// Blocking `serve` for any `BindSpec` with Ctrl+C graceful shutdown.
+fn serve<W>(router: Router, spec: BindSpec, cfg: ServerConfig) {
+    let srv, tids = start(router, spec, cfg, W);
+    let sig = baguio::signal_ctrl_c(srv.crt);
+    loop {
+        if baguio::signal_try_recv(sig) > 0 { break; }
+        baguio::sleep_blocking_ms(25);
+    }
+    baguio::close(sig);
+    stop_server(srv, tids[..]);
+}

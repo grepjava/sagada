@@ -9,7 +9,8 @@ Completed phases (Phases 0–10) are tracked in [PHASES.MD](PHASES.MD). This doc
 1. **Tier 1 — Shrink C Surface: Leaf Codecs & Hand-Rolled Crypto** — **DONE** (`~1,700` lines C removed)
 2. **Tier 2 — Shrink C Surface: HTTP/1.1 Parsing, Formatting & Middleware** — **DONE** (`~1,420` lines C removed)
 3. **Typed JSON Serialization & Deserialization** (`json_write<T>`, `json_read<T>`, `extract_json<T>`, `json_response`) — **DONE**
-4. **Tier 3 — Deep Protocol Engines (Evaluate Post-Benchmark)** (HTTP/2, HTTP/3, QUIC framing) — **Deferred**
+4. **Axum-Style Handler, Extractor, Response & Middleware Ergonomics** (`ergonomics.goose`) — **DONE**
+5. **Tier 3 — Deep Protocol Engines (Evaluate Post-Benchmark)** (HTTP/2, HTTP/3, QUIC framing) — **Deferred**
 
 ---
 
@@ -17,7 +18,7 @@ Completed phases (Phases 0–10) are tracked in [PHASES.MD](PHASES.MD). This doc
 
 ### Baseline vs Current Surface
 - **Baseline:** `12,782` lines of C (`11,819` in `src/*.c`, `963` in `include/sagada.h` + `src/sagada_internal.h`) vs `~6,430` lines of Goose (`*.goose`).
-- **After Tier 1 + Tier 2 + Typed JSON:** `~9,700` lines of C (`~8,850` in `src/*.c`, `~870` in headers — **~3,100 lines C removed / -24%**, with `5,806` of the remaining C lines in deferred Tier 3/4 `sagada_h2.c`, `sagada_h3.c`, `sagada_quic.c`, `sagada_tls.c`) vs `>10,000` lines of Goose (`*.goose`, now exceeding C).
+- **Current (after Tier 1 + Tier 2 + Typed JSON + Ergonomics):** `~10,500` lines of C (`9,595` in `src/*.c`, `906` in headers — including security hardening & KMP multipart pre-scan, with `~5,800` lines in deferred Tier 3/4 `sagada_h2.c`, `sagada_h3.c`, `sagada_quic.c`, `sagada_tls.c`) vs `13,627` lines of Goose (`*.goose`).
 - **Real Goose constraint:** `root struct` can own multiple `u8[>..]` growable buffers as a local variable, but cannot live inside `baguio`'s `slot_pool<T>`, cannot be sent over `qput`/`qpoll`, and cannot persist across `coro fn` yields. `thread_fn` workers also cannot share mutable Goose structs or cross-thread locks/atomics directly.
 - **Unlock:** Separate *cross-yield / cross-thread storage* (tiny generic C handles like `sagada_bufbag_*`, plus OpenSSL and rwlocked stores) from *untrusted-input protocol parsing & formatting* (pure, bounds-checked Goose operating on `const u8[:]` / `u8[>..]&`).
 
@@ -35,18 +36,18 @@ Completed phases (Phases 0–10) are tracked in [PHASES.MD](PHASES.MD). This doc
   - Kept only the mutex-protected `AccessLogSink` ring buffer and wall-clock/stderr helpers in C.
 
 ### Tier 2 — HTTP/1.1 Parsing, State Formatting & Middleware (Completed)
-- [x] **HTTP/1.1 Codec & Extractors (`src/sagada_http.c`: 1,663 → ~790 lines C)**:
-  - Kept a thin flat `Request`/`Response` field, KV, and parse-once query/form/multipart cache handle for cross-yield state.
+- [x] **HTTP/1.1 Codec & Extractors (`src/sagada_http.c`: 1,663 → ~900 lines C)**:
+  - Kept a thin flat `Request`/`Response` field, KV, and parse-once query/form/multipart cache handle for cross-yield state (plus linear-time KMP multipart pre-scan & shared RFC 2046 boundary parser).
   - Moved strict HTTP/1.1 request-line/header/chunked parsers, wire response serializer, URL percent-decoding, Base64, query/form/cookie/multipart parsers, and `parse_i64`/`parse_f64` into pure Goose (`http.goose` / `extract.goose`).
 - [x] **State & Metrics Formatting (`src/sagada_state.c`: 786 → ~700 lines C, including `sagada_bufbag_*`)**:
   - Moved Prometheus 0.0.4 text exposition formatting into `observability.goose`.
   - Kept the rwlocked `StateStore` map, lock-free atomic `ServerMetrics` counters/histograms, and `sagada_bufbag_*` in C.
-- [x] **Router Middleware Execution (`src/sagada_router.c`: 1,223 → ~930 lines C)**:
+- [x] **Router Middleware Execution (`src/sagada_router.c`: 1,223 → ~950 lines C)**:
   - Moved CORS header evaluation, compression negotiation, body-limit/rate-limit/header/request-id/trace/JSON-log middleware execution into `middleware.goose` (using single-lock `sagada_router_layer_snapshot`) and `Allow` header formatting into `router.goose`.
   - Kept the rwlocked segment radix-trie matcher in C for concurrent worker reads.
 
 ### Tier 3 — Deep Protocol Engines (Deferred — Evaluate Post-Benchmark)
-- `src/sagada_h2.c` (1,439 lines), `src/sagada_h3.c` (1,853 lines), and non-crypto QUIC packet/frame/loss logic in `src/sagada_quic.c` (~1,400 of 1,993 lines).
+- `src/sagada_h2.c`, `src/sagada_h3.c`, and non-crypto QUIC packet/frame/loss logic in `src/sagada_quic.c`.
 - Evaluate moving stateless sub-codecs (HPACK/QPACK Huffman & integer codecs, frame/varint parsers) to Goose while benchmarking against the ~98k req/s HTTP/2 baseline before touching stateful multi-stream tables.
 
 ### Tier 4 — Keep in C (Irreducible Core: ~1,500–2,000 lines)
@@ -65,7 +66,7 @@ Completed phases (Phases 0–10) are tracked in [PHASES.MD](PHASES.MD). This doc
 - [x] **Supported types**:
   - Primitives: `bool`, `i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64` (with strict integer range checks), `f32`/`f64` (rejecting non-finite `±Inf`/`NaN` overflow).
   - Strings: `u8[>..]`, `u8[>..<]`, `u8[..]` (runtime-bounded — initialize with `= [..N]`), common static-capacity `u8[..N]` (`1..64` plus common sizes up to `16384`), `JsonStr<u8[..K]>` for any arbitrary capacity `K`, and `const u8[:]` on write.
-  - Collections: `T[>..]`, `T[>..<]`, fixed-size `T[N]`, common `u8[N]` byte arrays (`1..64`, `96`, `128`, `192`, `256`, `384`, `512`, `768`, `1024`, `2048`, `4096`), and `JsonBytes<u8[N]>` for any arbitrary length `N`. *(Note: unlisted bare `u8[..K]` / `u8[N]` capacities now fail at compile time with a diagnostic pointing to `JsonStr<...>` / `JsonBytes<...>` instead of silently serializing as integer arrays.)*
+  - Collections: `T[>..]`, `T[>..<]`, fixed-size `T[N]`, common `u8[N]` byte arrays (`1..64`, `96`, `128`, `192`, `256`, `384`, `512`, `768`, `1024`, `2048`, `4096`), and `JsonBytes<u8[N]>` for any arbitrary length `N`. *(Note: unlisted bare `u8[..K]` / `u8[N]` capacities fail at compile time with a diagnostic pointing to `JsonStr<...>` / `JsonBytes<...>` instead of silently serializing as integer arrays.)*
   - Compound types: nested `struct`s, `root struct`s, and externally tagged `enum`s (`"Unit"` / `{"Variant": {...}}`) via `json_write_enum`/`json_read_enum`, inline `JsonEnum<E>`, or 1-line custom `sagada::json_write` / `sagada::json_read` overloads.
   - Explicit nullability via `enum Nullable<T> { Null, Some { value: T } }` (with `nullable_null`, `nullable_some`, `nullable_is_null`, `nullable_is_some`).
 
@@ -74,7 +75,7 @@ Completed phases (Phases 0–10) are tracked in [PHASES.MD](PHASES.MD). This doc
 - [x] **Duplicate keys**: Rejected across both known struct fields and unknown object keys (no silent overwrite/merge).
 - [x] **Unknown keys**: Skipped cleanly via `json::skip` (forward-compatible by default).
 - [x] **Allocation budget**: Tracks decoded element and string footprint (`clamp(input.len * 12, 64 KiB, 16 MiB)` by default) to prevent memory amplification via arrays of large fixed-buffer structs.
-- [x] **Path-qualified errors**: Full dotted/indexed paths reported on failure (e.g. `user.zip: missing required field`, `items[1].sku: missing required field`, `theme.Rgb.r: integer out of range for u8`).
+- [x] **Path-qualified errors**: Full dotted/indexed paths reported on failure (e.g. `user.zip: missing required field`, `items[1].sku: missing required field`, `theme.Rgb.r: integer out of range for u8`, `["a.b"]` for dotted keys).
 - [x] **Field naming**: Exact Goose struct field names (`camelCase`/`snake_case` renaming deferred until needed).
 
 ### `sagada` HTTP Integration (`extract.goose` / `response.goose`)
@@ -86,5 +87,31 @@ Completed phases (Phases 0–10) are tracked in [PHASES.MD](PHASES.MD). This doc
 - [x] **`json_response(val)` / `json_response(code, val)`** (and `json_response_enum`): Serialize directly into a `Response` with `Content-Type: application/json`.
 - [x] **Test coverage (`test/test_typed_json.goose`)**: Unit round-trips, defaults, unknown keys, duplicate keys, `Nullable<T>`, enums, float/int range, byte arrays, allocation-budget DoS, capacity/length/path errors, and HTTP `201`/`415`/`413`/`400`/`422` integration tests.
 
-### Packaging Path
-- Implemented and verified in `sagada` (`json_codec.goose`); ready to consider upstreaming the core codec to the Goose standard library once idioms stabilize.
+---
+
+## 3. Axum-Style Ergonomics (`ergonomics.goose`, `response.goose`, `server.goose`, `router.goose`) (Completed)
+
+**Goal:** Eliminate integer route/middleware IDs, manual dispatch switches, repetitive extraction error boilerplate, stringly-typed state, and per-transport server proliferation using Goose's compile-time `variants<E>`, `fields<T>`, overloaded case functions, and `return ... from` non-local returns.
+
+- [x] **1. Per-handler route enums (`route<E>`, `get<E>`/…, `fallback<E>`, `method_not_allowed<E>`, `dispatch_routes<E>`, `run_routes*<E>`)**:
+  - Define an enum of routes (`enum Api { CreateTodo, GetTodo { id: i64 }, ... }`) and one `fn sagada::handle(r: Api.Variant, ctx: sagada::Context)` per variant (or pass a custom handler overload set `H` via `run_routes<E, H>`).
+  - Compile-time exhaustiveness via `const for <N, V> in variants<E>` (missing a variant handler is a compile error; unknown variant names fail fast on startup).
+- [x] **2. Typed path parameters (`fill_path_params<V>`)**:
+  - Route enum variant fields are automatically parsed from `:param` / `*param` captures (supporting all integer/float/bool types, strings, `u8[..N]`, defaults, and `Nullable<T>`), returning `400 Bad Request` JSON on missing or invalid values.
+- [x] **3. Typed query and form structs (`extract_query<T>`, `extract_form<T>`, `query<T>`, `form<T>`)**:
+  - Reuses the reflection rules of `json_codec`: defaults, required fields, `Nullable<T>`, repeated-key arrays (`U[>..]`), strict integer/float range checks, and `400`/`413`/`415`/`422` rejections.
+- [x] **4. Short-circuiting extractors & rejections (`json<T>`, `json_enum<E>`, `query<T>`, `form<T>`, `reject`)**:
+  - Powered by Goose's `return ... from dispatch_routes_trap` in sync handlers (async `coro fn` handlers continue to use non-throwing `extract_json` / `extract_query` / `extract_form`).
+- [x] **5. Extensible `IntoResponse` (`into_response`, `StatusBody<T>`, `reply`, `created`)**:
+  - Each route variant handler can return a different type (`Response`, `const u8[:]`, `u8[>..]`, `i64` status code, `StatusBody<T>`, or any JSON-serializable `T`), and users can extend it via `fn sagada::into_response(v: MyType) -> sagada::Response`.
+- [x] **6. Typed shared state & per-request extensions (`state_put<T>` / `state_get_typed<T>`, `ext_put<T>` / `ext_get_typed<T>`)**:
+  - Verified binary serialization via Goose's `to_bytes`/`from_bytes<T[>..]>` for fixed structs/enums/primitives, plus `*_put_json` / `*_get_json` for dynamic `root struct`s.
+- [x] **7. Enum-based middleware layers (`layer_mw<Mw>`, `route_layer_mw<Mw>`, `sagada::before`, `sagada::after`, `run_routes_mw<E, Mw>`)**:
+  - Middleware variants carry typed config serialized directly into router layer storage (cloned cleanly across `nest`/`merge`), with default pass-through `before`/`after` overloads so each variant only implements the hook(s) it needs.
+- [x] **8. Unified transport `BindSpec`, chainable UFCS builders & router/string cleanups**:
+  - `BindSpec` (`bind_tcp`, `bind_unix`, `bind_h2c`, `bind_tls`, `bind_h3`) with overloaded `start` / `serve`.
+  - Chainable UFCS response builders: `.status()`, `.header()`, `.add_header()`, `.cookie()`, `.body()`, `.close()`.
+  - `nest_owned` / `merge_owned` (auto-destroying sub-routers), `u8[>..]` rvalue overloads across response/state/extract/router APIs, and `oneshot_routes*` / `test_routes_*` test helpers.
+- [x] **9. Updated examples & comprehensive test suite**:
+  - [`test/test_ergonomics.goose`](test/test_ergonomics.goose) (18th suite in `test/run_tests.sh`) covering all 9 areas end-to-end.
+  - Updated [`examples/rest_api.goose`](examples/rest_api.goose), [`examples/hello_world.goose`](examples/hello_world.goose), [`examples/observability_server.goose`](examples/observability_server.goose), [`examples/webtransport_server.goose`](examples/webtransport_server.goose), and [`examples/http_bench.goose`](examples/http_bench.goose).

@@ -92,6 +92,10 @@ typedef struct {
     sg_mp_cache_t    mp_cache;
     bool             param_limits_checked;
 
+    /* Transient borrowed config slice set around custom enum middleware calls */
+    const uint8_t   *mw_cfg_ptr;
+    int64_t          mw_cfg_len;
+
     /* Cross-yield incremental HTTP/1.1 head & chunked buffers */
     sg_buf_t         head_acc;
     int64_t          chk_state;
@@ -236,6 +240,8 @@ void sagada_req_reset(uint64_t req_h) {
     r->param_limits_checked = false;
     sg_mp_cache_clear(&r->mp_cache);
     sg_buf_clear(&r->head_acc);
+    r->mw_cfg_ptr = NULL;
+    r->mw_cfg_len = 0;
     r->chk_state = 0;
     r->chk_rem   = 0;
     sg_buf_clear(&r->chk_line);
@@ -485,6 +491,38 @@ bool sagada_req_fcache_get(uint64_t req_h, sagada_bytes_t key, gs_rref out) {
         if (sg_eq(base + sp->k_off, (int64_t)sp->k_len, key.data, key.len)) {
             if (sp->v_len > 0) sg_rref_append(out, base + sp->v_off, (int64_t)sp->v_len);
             return true;
+        }
+    }
+    return false;
+}
+
+int64_t sagada_req_fcache_count_for(uint64_t req_h, sagada_bytes_t key) {
+    if (!req_h) return 0;
+    sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    const uint8_t *base = r->form_cache.arena.data ? r->form_cache.arena.data : (const uint8_t *)"";
+    int64_t c = 0;
+    for (int64_t i = 0; i < r->form_cache.len; i++) {
+        const sg_kv_span_t *sp = &r->form_cache.items[i];
+        if (sg_eq(base + sp->k_off, (int64_t)sp->k_len, key.data, key.len)) {
+            c++;
+        }
+    }
+    return c;
+}
+
+bool sagada_req_fcache_get_at(uint64_t req_h, sagada_bytes_t key, int64_t idx, gs_rref out) {
+    if (!req_h || idx < 0) return false;
+    sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    const uint8_t *base = r->form_cache.arena.data ? r->form_cache.arena.data : (const uint8_t *)"";
+    int64_t seen = 0;
+    for (int64_t i = 0; i < r->form_cache.len; i++) {
+        const sg_kv_span_t *sp = &r->form_cache.items[i];
+        if (sg_eq(base + sp->k_off, (int64_t)sp->k_len, key.data, key.len)) {
+            if (seen == idx) {
+                if (sp->v_len > 0) sg_rref_append(out, base + sp->v_off, (int64_t)sp->v_len);
+                return true;
+            }
+            seen++;
         }
     }
     return false;
@@ -1157,6 +1195,26 @@ bool sagada_req_ext_get_i64(uint64_t req_h, sagada_bytes_t key, int64_t *val_out
         }
     }
     return false;
+}
+
+void sagada_req_set_mw_cfg(uint64_t req_h, sagada_bytes_t cfg) {
+    if (!req_h) return;
+    sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    if (cfg.data && cfg.len > 0) {
+        r->mw_cfg_ptr = cfg.data;
+        r->mw_cfg_len = cfg.len;
+    } else {
+        r->mw_cfg_ptr = NULL;
+        r->mw_cfg_len = 0;
+    }
+}
+
+void sagada_req_mw_cfg(uint64_t req_h, gs_rref out) {
+    if (!req_h) return;
+    sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    if (r->mw_cfg_ptr && r->mw_cfg_len > 0) {
+        sg_rref_append(out, r->mw_cfg_ptr, r->mw_cfg_len);
+    }
 }
 
 /* ==========================================================================

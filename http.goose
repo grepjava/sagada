@@ -154,6 +154,8 @@ extern fn sagada_req_fcache_mark_ready(req_h: u64);
 extern fn sagada_req_fcache_push(req_h: u64, key: const u8[:], val: const u8[:]) -> bool;
 extern fn sagada_req_fcache_overflow(req_h: u64) -> bool;
 extern fn sagada_req_fcache_get(req_h: u64, key: const u8[:], out: u8[>..]&) -> bool;
+extern fn sagada_req_fcache_count_for(req_h: u64, key: const u8[:]) -> i64;
+extern fn sagada_req_fcache_get_at(req_h: u64, key: const u8[:], idx: i64, out: u8[>..]&) -> bool;
 
 extern fn sagada_req_mcache_ready(req_h: u64) -> bool;
 extern fn sagada_req_mcache_mark_ready(req_h: u64);
@@ -208,6 +210,8 @@ extern fn sagada_req_ext_set(req_h: u64, key: const u8[:], val: const u8[:]);
 extern fn sagada_req_ext_get(req_h: u64, key: const u8[:], out: u8[>..]&) -> bool;
 extern fn sagada_req_ext_set_i64(req_h: u64, key: const u8[:], val: i64);
 extern fn sagada_req_ext_get_i64(req_h: u64, key: const u8[:], val_out: i64&) -> bool;
+extern fn sagada_req_set_mw_cfg(req_h: u64, cfg: const u8[:]);
+extern fn sagada_req_mw_cfg(req_h: u64, out: u8[>..]&);
 
 extern fn sagada_resp_create(status: i64) -> u64;
 extern fn sagada_resp_destroy(resp_h: u64);
@@ -357,6 +361,20 @@ fn sagada_method_parse(s: const u8[:]) -> i64 {
     if s == "OPTIONS" { return METHOD_OPTIONS; }
     if s == "TRACE"   { return METHOD_TRACE; }
     if s == "CONNECT" { return METHOD_CONNECT; }
+    return -1;
+}
+
+fn method_from_name(s: const u8[:]) -> i64 {
+    if sagada_ascii_ieq(s, "GET")     { return METHOD_GET; }
+    if sagada_ascii_ieq(s, "POST")    { return METHOD_POST; }
+    if sagada_ascii_ieq(s, "PUT")     { return METHOD_PUT; }
+    if sagada_ascii_ieq(s, "PATCH")   { return METHOD_PATCH; }
+    if sagada_ascii_ieq(s, "DELETE")  { return METHOD_DELETE; }
+    if sagada_ascii_ieq(s, "HEAD")    { return METHOD_HEAD; }
+    if sagada_ascii_ieq(s, "OPTIONS") { return METHOD_OPTIONS; }
+    if sagada_ascii_ieq(s, "TRACE")   { return METHOD_TRACE; }
+    if sagada_ascii_ieq(s, "CONNECT") { return METHOD_CONNECT; }
+    if sagada_ascii_ieq(s, "ANY") || s == "*" { return METHOD_ANY; }
     return -1;
 }
 
@@ -1047,6 +1065,18 @@ fn sagada_req_form_get(req_h: u64, key: const u8[:], out: u8[>..]&) -> bool {
     if req_h == 0 { return false; }
     http_ensure_form_cache(req_h);
     return sagada_req_fcache_get(req_h, key, out);
+}
+
+fn sagada_req_form_count_for(req_h: u64, key: const u8[:]) -> i64 {
+    if req_h == 0 { return 0; }
+    http_ensure_form_cache(req_h);
+    return sagada_req_fcache_count_for(req_h, key);
+}
+
+fn sagada_req_form_get_at(req_h: u64, key: const u8[:], idx: i64, out: u8[>..]&) -> bool {
+    if req_h == 0 { return false; }
+    http_ensure_form_cache(req_h);
+    return sagada_req_fcache_get_at(req_h, key, idx, out);
 }
 
 fn sagada_req_cookie_get(req_h: u64, name: const u8[:], out: u8[>..]&) -> bool {

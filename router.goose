@@ -45,6 +45,7 @@ extern fn sagada_router_set_state(router_h: u64, state_h: u64);
 extern fn sagada_router_state(router_h: u64) -> u64;
 
 extern fn sagada_router_add_custom_layer(router_h: u64, route_id: i64, mw_id: i64);
+extern fn sagada_router_add_custom_layer_data(router_h: u64, route_id: i64, mw_id: i64, data: const u8[:]);
 extern fn sagada_router_add_request_id_layer(router_h: u64, route_id: i64, header_name: const u8[:]);
 extern fn sagada_router_add_trace_layer(router_h: u64, route_id: i64, enabled: bool);
 extern fn sagada_router_add_cors_layer(router_h: u64, route_id: i64,
@@ -126,9 +127,46 @@ fn nest(r: Router, prefix: const u8[:], sub: Router) -> bool {
     return sagada_router_nest(r.handle, prefix, sub.handle);
 }
 
+fn nest(r: Router, prefix: const u8[>..], sub: Router) -> bool {
+    return sagada_router_nest(r.handle, prefix[..], sub.handle);
+}
+
+// Nest `sub` under `prefix` and automatically destroy the consumed child router.
+fn nest_owned(r: Router, prefix: const u8[:], sub: Router) -> bool {
+    let ok = sagada_router_nest(r.handle, prefix, sub.handle);
+    if sub.handle != 0 && sub.handle != r.handle {
+        router_destroy(sub);
+    }
+    return ok;
+}
+
+fn nest_owned(r: Router, prefix: const u8[>..], sub: Router) -> bool {
+    return nest_owned(r, prefix[..], sub);
+}
+
 fn merge(r: Router, other: Router) -> bool {
     return sagada_router_merge(r.handle, other.handle);
 }
+
+// Merge `other` into `r` and automatically destroy the consumed router.
+fn merge_owned(r: Router, other: Router) -> bool {
+    let ok = sagada_router_merge(r.handle, other.handle);
+    if other.handle != 0 && other.handle != r.handle {
+        router_destroy(other);
+    }
+    return ok;
+}
+
+// `u8[>..]` convenience overloads for dynamic route patterns & layer values
+fn route(r: Router, method: i64, pattern: const u8[>..], handler_id: i64) -> i64 { return route(r, method, pattern[..], handler_id); }
+fn get(r: Router, pattern: const u8[>..], handler_id: i64) -> i64     { return route(r, METHOD_GET, pattern[..], handler_id); }
+fn post(r: Router, pattern: const u8[>..], handler_id: i64) -> i64    { return route(r, METHOD_POST, pattern[..], handler_id); }
+fn put(r: Router, pattern: const u8[>..], handler_id: i64) -> i64     { return route(r, METHOD_PUT, pattern[..], handler_id); }
+fn patch(r: Router, pattern: const u8[>..], handler_id: i64) -> i64   { return route(r, METHOD_PATCH, pattern[..], handler_id); }
+fn delete(r: Router, pattern: const u8[>..], handler_id: i64) -> i64  { return route(r, METHOD_DELETE, pattern[..], handler_id); }
+fn head(r: Router, pattern: const u8[>..], handler_id: i64) -> i64    { return route(r, METHOD_HEAD, pattern[..], handler_id); }
+fn options(r: Router, pattern: const u8[>..], handler_id: i64) -> i64 { return route(r, METHOD_OPTIONS, pattern[..], handler_id); }
+fn any(r: Router, pattern: const u8[>..], handler_id: i64) -> i64     { return route(r, METHOD_ANY, pattern[..], handler_id); }
 
 fn fallback(r: Router, handler_id: i64) {
     sagada_router_set_fallback(r.handle, handler_id);
@@ -228,11 +266,20 @@ fn route_layer_rate_limit(r: Router, route_id: i64, lim: RateLimiter) {
 fn layer_set_header(r: Router, key: const u8[:], val: const u8[:]) {
     sagada_router_add_set_header_layer(r.handle, 0, key, val, false);
 }
+fn layer_set_header(r: Router, key: const u8[:], val: const u8[>..]) {
+    sagada_router_add_set_header_layer(r.handle, 0, key, val[..], false);
+}
 fn layer_set_header_if_missing(r: Router, key: const u8[:], val: const u8[:]) {
     sagada_router_add_set_header_layer(r.handle, 0, key, val, true);
 }
+fn layer_set_header_if_missing(r: Router, key: const u8[:], val: const u8[>..]) {
+    sagada_router_add_set_header_layer(r.handle, 0, key, val[..], true);
+}
 fn route_layer_set_header(r: Router, route_id: i64, key: const u8[:], val: const u8[:]) {
     sagada_router_add_set_header_layer(r.handle, route_id, key, val, false);
+}
+fn route_layer_set_header(r: Router, route_id: i64, key: const u8[:], val: const u8[>..]) {
+    sagada_router_add_set_header_layer(r.handle, route_id, key, val[..], false);
 }
 
 fn layer_normalize_path(r: Router) {

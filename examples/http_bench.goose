@@ -1,26 +1,32 @@
 // examples/http_bench.goose — Multi-core HTTP/1.1 keep-alive throughput benchmark
-// comparing plain static routing vs parameterized JSON + middleware layers on Sagada + Baguio.
+// comparing plain static routing vs parameterized typed-JSON + middleware layers on Sagada + Baguio.
 import std;
 import baguio from "../../baguio";
 import sagada from "..";
 
-const R_PLAIN: i64 = 1;
-const R_JSON: i64  = 2;
+struct BenchUser {
+    id: i64,
+    message: u8[..32],
+}
 
-fn bench_dispatch(ctx: sagada::Context) -> sagada::Response {
-    let hid = sagada::handler_id(ctx);
-    if hid == R_PLAIN {
-        return sagada::text("Hello, World!");
-    }
-    if hid == R_JSON {
-        let id, _ = sagada::path_param(ctx, "id");
-        return sagada::json_raw(str("{\"id\":", id[..], ",\"message\":\"Hello, World!\"}")[..]);
-    }
-    return sagada::not_found("Not Found");
+enum Bench {
+    Plaintext,
+    User { id: i64 },
+}
+
+fn sagada::handle(r: Bench.Plaintext, ctx: sagada::Context) -> const u8[:] {
+    let _ = r;
+    let _ = ctx;
+    return "Hello, World!";
+}
+
+fn sagada::handle(r: Bench.User, ctx: sagada::Context) -> BenchUser {
+    let _ = ctx;
+    return BenchUser { id: r.id, message: "Hello, World!" };
 }
 
 thread_fn bench_srv_worker(rt: baguio::CoroRuntime, wid: i64) {
-    sagada::run_worker(rt, wid, bench_dispatch);
+    sagada::run_routes<Bench>(rt, wid);
 }
 
 coro fn load_client(crt: baguio::CoroRuntime, port: i64, reqs: i64, mode: i64,
@@ -160,25 +166,25 @@ fn main() {
     // 1. Plaintext static route (minimal layers)
     {
         let app = sagada::router_new();
-        let _ = sagada::get(app, "/plaintext", R_PLAIN);
+        let _ = sagada::get<Bench>(app, "/plaintext", "Plaintext");
         var cfg = sagada::server_config_default();
         cfg.workers = 4;
-        let srv, tids = sagada::start_server(app, "127.0.0.1", 0, cfg, bench_srv_worker);
+        let srv, tids = sagada::start(app, sagada::bind_tcp("127.0.0.1", 0), cfg, bench_srv_worker);
         run_bench("GET /plaintext (no middleware)      ", srv.port, 0, 64, 500);
         sagada::stop_server(srv, tids[..]);
         sagada::router_destroy(app);
     }
 
-    // 2. Parameterized JSON route + RequestId + SetResponseHeader layers
+    // 2. Parameterized typed-JSON route + RequestId + SetResponseHeader layers
     {
         let app = sagada::router_new();
-        let _ = sagada::get(app, "/users/:id", R_JSON);
+        let _ = sagada::get<Bench>(app, "/users/:id", "User");
         sagada::layer_request_id(app, "x-request-id");
         sagada::layer_set_header(app, "x-powered-by", "sagada");
         var cfg = sagada::server_config_default();
         cfg.workers = 4;
-        let srv, tids = sagada::start_server(app, "127.0.0.1", 0, cfg, bench_srv_worker);
-        run_bench("GET /users/:id (JSON + 2 layers)    ", srv.port, 1, 64, 500);
+        let srv, tids = sagada::start(app, sagada::bind_tcp("127.0.0.1", 0), cfg, bench_srv_worker);
+        run_bench("GET /users/:id (typed JSON + 2 layers)", srv.port, 1, 64, 500);
         sagada::stop_server(srv, tids[..]);
         sagada::router_destroy(app);
     }

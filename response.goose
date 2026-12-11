@@ -262,3 +262,165 @@ fn resp_body(r: Response) -> u8[>..] {
 fn resp_body_len(r: Response) -> i64 {
     return sagada_resp_body_len(r.handle);
 }
+
+// ============================================================================
+// Chainable UFCS Response Builders (`res.status(201).header("Location", url)`)
+// ============================================================================
+
+fn status(r: Response, code: i64) -> Response {
+    sagada_resp_set_status(r.handle, code);
+    return r;
+}
+
+fn header(r: Response, key: const u8[:], val: const u8[:]) -> Response {
+    sagada_resp_set_header(r.handle, key, val);
+    return r;
+}
+
+fn header(r: Response, key: const u8[:], val: const u8[>..]) -> Response {
+    sagada_resp_set_header(r.handle, key, val[..]);
+    return r;
+}
+
+fn header(r: Response, key: const u8[>..], val: const u8[:]) -> Response {
+    sagada_resp_set_header(r.handle, key[..], val);
+    return r;
+}
+
+fn header(r: Response, key: const u8[>..], val: const u8[>..]) -> Response {
+    sagada_resp_set_header(r.handle, key[..], val[..]);
+    return r;
+}
+
+fn add_header(r: Response, key: const u8[:], val: const u8[:]) -> Response {
+    sagada_resp_append_header(r.handle, key, val);
+    return r;
+}
+
+fn add_header(r: Response, key: const u8[:], val: const u8[>..]) -> Response {
+    sagada_resp_append_header(r.handle, key, val[..]);
+    return r;
+}
+
+fn body(r: Response, data: const u8[:]) -> Response {
+    sagada_resp_set_body(r.handle, data);
+    return r;
+}
+
+fn body(r: Response, data: const u8[>..]) -> Response {
+    sagada_resp_set_body(r.handle, data[..]);
+    return r;
+}
+
+fn close(r: Response) -> Response {
+    sagada_resp_set_close(r.handle, true);
+    return r;
+}
+
+fn cookie(r: Response, name: const u8[:], value: const u8[:]) -> Response {
+    return set_cookie(r, name, value);
+}
+
+fn cookie(r: Response, name: const u8[:], value: const u8[>..]) -> Response {
+    return set_cookie(r, name, value[..]);
+}
+
+fn cookie(r: Response, name: const u8[:], value: const u8[:],
+          path: const u8[:], max_age: i64, http_only: bool, secure: bool,
+          same_site: const u8[:]) -> Response {
+    return set_cookie(r, name, value, path, max_age, http_only, secure, same_site);
+}
+
+// ============================================================================
+// `u8[>..]` Convenience Overloads (no `[..]` required for dynamic strings)
+// ============================================================================
+
+fn text(body: const u8[>..]) -> Response                        { return text(body[..]); }
+fn text(code: i64, body: const u8[>..]) -> Response             { return text(code, body[..]); }
+fn html(body: const u8[>..]) -> Response                        { return html(body[..]); }
+fn html(code: i64, body: const u8[>..]) -> Response             { return html(code, body[..]); }
+fn json_raw(body: const u8[>..]) -> Response                    { return json_raw(body[..]); }
+fn json_raw(code: i64, body: const u8[>..]) -> Response         { return json_raw(code, body[..]); }
+fn bytes(body: const u8[>..]) -> Response                       { return bytes(body[..]); }
+fn bytes(body: const u8[>..], content_type: const u8[:]) -> Response { return bytes(body[..], content_type); }
+fn redirect_to(location: const u8[>..]) -> Response             { return redirect_to(location[..]); }
+fn redirect_found(location: const u8[>..]) -> Response          { return redirect_found(location[..]); }
+fn redirect_temporary(location: const u8[>..]) -> Response      { return redirect_temporary(location[..]); }
+fn redirect_permanent(location: const u8[>..]) -> Response      { return redirect_permanent(location[..]); }
+fn error_json(code: i64, message: const u8[>..]) -> Response    { return error_json(code, message[..]); }
+fn bad_request(msg: const u8[>..]) -> Response                  { return bad_request(msg[..]); }
+fn unauthorized(msg: const u8[>..]) -> Response                 { return unauthorized(msg[..]); }
+fn forbidden(msg: const u8[>..]) -> Response                    { return forbidden(msg[..]); }
+fn not_found(msg: const u8[>..]) -> Response                    { return not_found(msg[..]); }
+fn conflict(msg: const u8[>..]) -> Response                     { return conflict(msg[..]); }
+fn payload_too_large(msg: const u8[>..]) -> Response            { return payload_too_large(msg[..]); }
+fn unsupported_media_type(msg: const u8[>..]) -> Response       { return unsupported_media_type(msg[..]); }
+fn unprocessable(msg: const u8[>..]) -> Response                { return unprocessable(msg[..]); }
+fn too_many_requests(msg: const u8[>..]) -> Response            { return too_many_requests(msg[..]); }
+fn internal_error(msg: const u8[>..]) -> Response               { return internal_error(msg[..]); }
+fn gateway_timeout(msg: const u8[>..]) -> Response              { return gateway_timeout(msg[..]); }
+fn with_header(r: Response, key: const u8[:], val: const u8[>..]) -> Response   { return with_header(r, key, val[..]); }
+fn append_header(r: Response, key: const u8[:], val: const u8[>..]) -> Response { return append_header(r, key, val[..]); }
+fn with_body(r: Response, data: const u8[>..]) -> Response                      { return with_body(r, data[..]); }
+
+// ============================================================================
+// Extensible `IntoResponse` & `StatusBody<T>` (`(StatusCode, T)` equivalent)
+// ============================================================================
+// Handlers returning any type `T` are converted via `into_response(val)`:
+//   - `Response`      -> returned as-is
+//   - `const u8[:]`   -> 200 `text/plain; charset=utf-8`
+//   - `u8[>..]` / `u8[>..<]` -> 200 `text/plain; charset=utf-8`
+//   - `i64`           -> empty response with that HTTP status code
+//   - `StatusBody<T>` -> converts `body` via `into_response`, then sets `status`
+//   - any other `T`   -> 200 `application/json` via `json_response(v)`
+// Users can extend conversion for their own types by declaring:
+//   `fn sagada::into_response(v: MyType) -> sagada::Response { ... }`
+
+struct StatusBody<T> {
+    status: i64 = STATUS_OK,
+    body: T,
+}
+
+fn reply<T>(code: i64, body: T) -> StatusBody<T> {
+    return StatusBody<T> { status: code, body: body };
+}
+
+fn created<T>(body: T) -> StatusBody<T> {
+    return StatusBody<T> { status: STATUS_CREATED, body: body };
+}
+
+fn into_response_ranked<T>(sb: StatusBody<T>, p: i32) -> Response {
+    let _ = p;
+    let r = into_response(sb.body);
+    return with_status(r, sb.status);
+}
+
+fn into_response_ranked<T>(v: T, p: f64) -> Response {
+    let _ = p;
+    return json_response(v);
+}
+
+fn into_response(r: Response) -> Response {
+    return r;
+}
+
+fn into_response(s: const u8[:]) -> Response {
+    return text(s);
+}
+
+fn into_response(s: u8[>..]) -> Response {
+    return text(s[..]);
+}
+
+fn into_response(s: u8[>..<]) -> Response {
+    return text(s[..]);
+}
+
+fn into_response(code: i64) -> Response {
+    return status(code);
+}
+
+fn into_response<T>(v: T) -> Response {
+    let p: i32 = 0;
+    return into_response_ranked(v, p);
+}

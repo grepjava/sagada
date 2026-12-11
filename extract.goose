@@ -425,6 +425,16 @@ fn form_param_i64(ctx: Context, key: const u8[:]) -> i64, bool {
     return parse_i64(raw[..]);
 }
 
+fn form_param_count(ctx: Context, key: const u8[:]) -> i64 {
+    return sagada_req_form_count_for(ctx.req.handle, key);
+}
+
+fn form_param_at(ctx: Context, key: const u8[:], idx: i64) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = sagada_req_form_get_at(ctx.req.handle, key, idx, out);
+    return out, ok;
+}
+
 fn multipart_count(ctx: Context) -> i64 {
     return sagada_req_multipart_count(ctx.req.handle);
 }
@@ -507,3 +517,27 @@ fn ext_get_i64(ctx: Context, key: const u8[:]) -> i64, bool {
 fn request_id(ctx: Context) -> u8[>..], bool {
     return ext_get(ctx, "sagada.request_id");
 }
+
+// `u8[>..]` convenience overloads for extractors & extensions
+fn path_param(ctx: Context, name: const u8[>..]) -> u8[>..], bool       { return path_param(ctx, name[..]); }
+fn path_param_i64(ctx: Context, name: const u8[>..]) -> i64, bool       { return path_param_i64(ctx, name[..]); }
+fn path_param_f64(ctx: Context, name: const u8[>..]) -> f64, bool       { return path_param_f64(ctx, name[..]); }
+fn path_param_bool(ctx: Context, name: const u8[>..]) -> bool, bool     { return path_param_bool(ctx, name[..]); }
+fn query_param(ctx: Context, key: const u8[>..]) -> u8[>..], bool       { return query_param(ctx, key[..]); }
+fn query_param_i64(ctx: Context, key: const u8[>..]) -> i64, bool       { return query_param_i64(ctx, key[..]); }
+fn query_param_bool(ctx: Context, key: const u8[>..]) -> bool, bool     { return query_param_bool(ctx, key[..]); }
+fn query_param_count(ctx: Context, key: const u8[>..]) -> i64           { return query_param_count(ctx, key[..]); }
+fn query_param_at(ctx: Context, key: const u8[>..], idx: i64) -> u8[>..], bool { return query_param_at(ctx, key[..], idx); }
+fn form_param(ctx: Context, key: const u8[>..]) -> u8[>..], bool        { return form_param(ctx, key[..]); }
+fn form_param_i64(ctx: Context, key: const u8[>..]) -> i64, bool        { return form_param_i64(ctx, key[..]); }
+fn form_param_count(ctx: Context, key: const u8[>..]) -> i64            { return form_param_count(ctx, key[..]); }
+fn form_param_at(ctx: Context, key: const u8[>..], idx: i64) -> u8[>..], bool { return form_param_at(ctx, key[..], idx); }
+fn header(ctx: Context, key: const u8[>..]) -> u8[>..], bool            { return header(ctx, key[..]); }
+fn cookie(ctx: Context, name: const u8[>..]) -> u8[>..], bool           { return cookie(ctx, name[..]); }
+fn ext_set(ctx: Context, key: const u8[>..], val: const u8[:])          { sagada_req_ext_set(ctx.req.handle, key[..], val); }
+fn ext_set(ctx: Context, key: const u8[:], val: const u8[>..])          { sagada_req_ext_set(ctx.req.handle, key, val[..]); }
+fn ext_set(ctx: Context, key: const u8[>..], val: const u8[>..])        { sagada_req_ext_set(ctx.req.handle, key[..], val[..]); }
+fn ext_get(ctx: Context, key: const u8[>..]) -> u8[>..], bool           { return ext_get(ctx, key[..]); }
+fn ext_set_i64(ctx: Context, key: const u8[>..], val: i64)              { sagada_req_ext_set_i64(ctx.req.handle, key[..], val); }
+fn ext_get_i64(ctx: Context, key: const u8[>..]) -> i64, bool           { return ext_get_i64(ctx, key[..]); }
+fn json_rejection(code: i64, detail: const u8[>..]) -> Response         { return json_rejection(code, detail[..]); }

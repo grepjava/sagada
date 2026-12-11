@@ -1,102 +1,89 @@
-// examples/rest_api.goose — Full JSON CRUD REST API on Sagada + Baguio.
-// Demonstrates nested routers (`/api/v1`), shared `StateStore`, `Json` extractor
-// with stdlib `json`, CORS + RequestId + NormalizePath layers, custom Bearer
-// auth middleware, and a live end-to-end TCP CRUD self-test.
+// examples/rest_api.goose — Ergonomic JSON CRUD REST API on Sagada + Baguio.
+// Demonstrates enum route handlers (`handle(r: Api.Variant, ctx)`), typed path
+// parameters, short-circuiting `json<T>` / `reject`, heterogeneous `IntoResponse`
+// return types, typed `StateStore` (`state_put` / `state_get_typed`), enum
+// middleware (`ApiMw.Auth`), `nest_owned`, chainable `.header(...)`, unified
+// `start(..., bind_tcp(...))`, and a live end-to-end TCP CRUD self-test.
 import std;
-import json;
 import baguio from "../../baguio";
 import sagada from "..";
 
-const R_CREATE_TODO: i64 = 1;
-const R_GET_TODO: i64    = 2;
-const R_UPDATE_TODO: i64 = 3;
-const R_DELETE_TODO: i64 = 4;
-
-const MW_AUTH: i64 = 100;
-
-fn auth_middleware(ctx: sagada::Context, mw_id: i64, phase: i64,
-                   resp: sagada::Response) -> sagada::Response {
-    if mw_id == MW_AUTH && phase == sagada::MW_BEFORE {
-        let tok, ok = sagada::bearer_token(ctx);
-        if !ok || tok[..] != "secret-token" {
-            return sagada::error_json(sagada::STATUS_UNAUTHORIZED, "invalid or missing bearer token");
-        }
-        sagada::ext_set(ctx, "actor", "admin");
-        return sagada::mw_continue();
-    }
-    return resp;
+struct Todo {
+    id: i64 = 0,
+    title: u8[..128] = [],
+    done: bool = false,
 }
 
-fn api_dispatch(ctx: sagada::Context) -> sagada::Response {
-    let hid = sagada::handler_id(ctx);
+struct CreateTodoReq {
+    title: u8[..128],
+}
 
-    if hid == R_CREATE_TODO {
-        let raw, rc = sagada::extract_json_body(ctx);
-        if rc != sagada::STATUS_OK { return sagada::json_rejection(rc); }
-        var doc: json::Node[>..] = [];
-        var decoded: u8[>..] = [];
-        let root, err = json::parse(raw[..], doc, decoded);
-        if err.len > 0 {
-            return sagada::error_json(sagada::STATUS_BAD_REQUEST, err[..]);
-        }
-        let title_s, tok = json::as_string(json::member(root, "title"));
-        if !tok || title_s.len == 0 {
-            return sagada::error_json(sagada::STATUS_UNPROCESSABLE_ENTITY, "missing title");
-        }
-        let id = sagada::state_incr(ctx.state, "next_id");
-        let id_str = str(id);
-        let item_json = str("{\"id\":", id_str[..], ",\"title\":\"", title_s, "\",\"done\":false}");
-        sagada::state_set(ctx.state, str("todo:", id_str[..])[..], item_json[..]);
-        let r = sagada::json_raw(sagada::STATUS_CREATED, item_json[..]);
-        let _ = sagada::with_header(r, "Location", str("/api/v1/todos/", id_str[..])[..]);
-        return r;
+struct UpdateTodoReq {
+    title: u8[..128],
+    done: bool = false,
+}
+
+enum Api {
+    CreateTodo,
+    GetTodo    { id: i64 },
+    UpdateTodo { id: i64 },
+    DeleteTodo { id: i64 },
+}
+
+enum ApiMw {
+    Auth { token: u8[..64] },
+}
+
+fn sagada::before(m: ApiMw.Auth, ctx: sagada::Context) -> sagada::Response {
+    let tok, ok = sagada::bearer_token(ctx);
+    if !ok || tok[..] != m.token[..] {
+        return sagada::error_json(sagada::STATUS_UNAUTHORIZED, "invalid or missing bearer token");
     }
+    sagada::ext_set(ctx, "actor", "admin");
+    return sagada::mw_continue();
+}
 
-    if hid == R_GET_TODO {
-        let id, _ = sagada::path_param(ctx, "id");
-        let val, found = sagada::state_get(ctx.state, str("todo:", id[..])[..]);
-        if !found {
-            return sagada::error_json(sagada::STATUS_NOT_FOUND, "todo not found");
-        }
-        return sagada::json_raw(val[..]);
+fn sagada::handle(r: Api.CreateTodo, ctx: sagada::Context) -> sagada::Response {
+    let _ = r;
+    let req = sagada::json<CreateTodoReq>(ctx);
+    if req.title.len == 0 {
+        sagada::reject(sagada::STATUS_UNPROCESSABLE_ENTITY, "missing title");
     }
+    let id = sagada::state_incr(ctx.state, "next_id");
+    let todo = Todo { id: id, title: req.title, done: false };
+    sagada::state_put(ctx.state, str("todo:", id), todo);
+    return sagada::json_response(sagada::STATUS_CREATED, todo)
+        .header("Location", str("/api/v1/todos/", id));
+}
 
-    if hid == R_UPDATE_TODO {
-        let id, _ = sagada::path_param(ctx, "id");
-        let key = str("todo:", id[..]);
-        if !sagada::state_contains(ctx.state, key[..]) {
-            return sagada::error_json(sagada::STATUS_NOT_FOUND, "todo not found");
-        }
-        let raw, rc = sagada::extract_json_body(ctx);
-        if rc != sagada::STATUS_OK { return sagada::json_rejection(rc); }
-        var doc: json::Node[>..] = [];
-        var decoded: u8[>..] = [];
-        let root, err = json::parse(raw[..], doc, decoded);
-        if err.len > 0 {
-            return sagada::error_json(sagada::STATUS_BAD_REQUEST, err[..]);
-        }
-        let title_s, _ = json::as_string(json::member(root, "title"));
-        let done_b, _  = json::as_bool(json::member(root, "done"));
-        let done_str = if done_b { "true" } else { "false" };
-        let item_json = str("{\"id\":", id[..], ",\"title\":\"", title_s, "\",\"done\":", done_str, "}");
-        sagada::state_set(ctx.state, key[..], item_json[..]);
-        return sagada::json_raw(item_json[..]);
+fn sagada::handle(r: Api.GetTodo, ctx: sagada::Context) -> Todo {
+    let todo, found = sagada::state_get_typed<Todo>(ctx.state, str("todo:", r.id));
+    if !found {
+        sagada::reject(sagada::STATUS_NOT_FOUND, "todo not found");
     }
+    return todo;
+}
 
-    if hid == R_DELETE_TODO {
-        let id, _ = sagada::path_param(ctx, "id");
-        let removed = sagada::state_remove(ctx.state, str("todo:", id[..])[..]);
-        if !removed {
-            return sagada::error_json(sagada::STATUS_NOT_FOUND, "todo not found");
-        }
-        return sagada::no_content();
+fn sagada::handle(r: Api.UpdateTodo, ctx: sagada::Context) -> Todo {
+    let key = str("todo:", r.id);
+    if !sagada::state_contains(ctx.state, key[..]) {
+        sagada::reject(sagada::STATUS_NOT_FOUND, "todo not found");
     }
+    let req = sagada::json<UpdateTodoReq>(ctx);
+    let todo = Todo { id: r.id, title: req.title, done: req.done };
+    sagada::state_put(ctx.state, key[..], todo);
+    return todo;
+}
 
-    return sagada::error_json(sagada::STATUS_NOT_FOUND, "route not found");
+fn sagada::handle(r: Api.DeleteTodo, ctx: sagada::Context) -> i64 {
+    if !sagada::state_remove(ctx.state, str("todo:", r.id)) {
+        sagada::reject(sagada::STATUS_NOT_FOUND, "todo not found");
+    }
+    return sagada::STATUS_NO_CONTENT;
 }
 
 thread_fn api_worker(rt: baguio::CoroRuntime, wid: i64) {
-    sagada::run_worker_with_mw(rt, wid, api_dispatch, auth_middleware);
+    sagada::run_routes_mw<Api, ApiMw>(rt, wid);
 }
 
 fn crud_req(i: i64) -> const u8[:] {
@@ -110,9 +97,13 @@ fn crud_req(i: i64) -> const u8[:] {
         return "GET /api/v1/todos/1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n";
     }
     if i == 3 {
-        return "PUT /api/v1/todos/1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: 36\r\nConnection: close\r\n\r\n{\"title\":\"Ship Sagada!\",\"done\":true}";
+        // Title with embedded quotes verifies typed JSON escaping (no JSON injection!)
+        return "PUT /api/v1/todos/1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"title\":\"Ship \\\"Sagada\\\"!\",\"done\":true}";
     }
     if i == 4 {
+        return "GET /api/v1/todos/not-an-id HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n";
+    }
+    if i == 5 {
         return "DELETE /api/v1/todos/1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n";
     }
     return "GET /api/v1/todos/1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nConnection: close\r\n\r\n";
@@ -123,7 +114,8 @@ fn crud_expected_code(i: i64) -> i64 {
     if i == 1 { return 201; }
     if i == 2 { return 200; }
     if i == 3 { return 200; }
-    if i == 4 { return 204; }
+    if i == 4 { return 400; }
+    if i == 5 { return 204; }
     return 404;
 }
 
@@ -131,7 +123,7 @@ coro fn crud_client(crt: baguio::CoroRuntime, port: i64, done: baguio::Unbounded
     yield baguio::Wait resume baguio::Event
 {
     var i: i64 = 0;
-    while i < 6 {
+    while i < 7 {
         let s, cst = baguio::tcp_connect(crt, "127.0.0.1", port);
         assert(baguio::is_valid(s));
         if cst == 0 {
@@ -152,6 +144,14 @@ coro fn crud_client(crt: baguio::CoroRuntime, port: i64, done: baguio::Unbounded
         assert(code == crud_expected_code(i));
         {
             let body = sagada::resp_body(resp);
+            if i == 1 {
+                let loc, lok = sagada::resp_header(resp, "Location");
+                assert(lok && loc[..] == "/api/v1/todos/1");
+            }
+            if i == 3 {
+                // Verify round-tripped JSON properly escapes the embedded quotes
+                assert(body[..] == "{\"id\":1,\"title\":\"Ship \\\"Sagada\\\"!\",\"done\":true}");
+            }
             print("step ", i + 1, " -> HTTP ", code, " ", body[..], "\n");
         }
         sagada::http_client_destroy(op);
@@ -174,27 +174,26 @@ thread_fn crud_worker(rt: baguio::CoroRuntime, wid: i64) {
 fn main() {
     let store = sagada::state_new();
 
-    // Build nested `/api/v1` router
+    // Build nested `/api/v1` router using route enum variants
     let todos = sagada::router_new();
-    let _ = sagada::post(todos, "/todos", R_CREATE_TODO);
-    let _ = sagada::get(todos, "/todos/:id", R_GET_TODO);
-    let _ = sagada::put(todos, "/todos/:id", R_UPDATE_TODO);
-    let _ = sagada::delete(todos, "/todos/:id", R_DELETE_TODO);
+    let _ = sagada::post<Api>(todos, "/todos", "CreateTodo");
+    let _ = sagada::get<Api>(todos, "/todos/:id", "GetTodo");
+    let _ = sagada::put<Api>(todos, "/todos/:id", "UpdateTodo");
+    let _ = sagada::delete<Api>(todos, "/todos/:id", "DeleteTodo");
 
     let app = sagada::router_new();
     sagada::with_state(app, store);
-    assert(sagada::nest(app, "/api/v1", todos));
-    sagada::router_destroy(todos);
+    assert(sagada::nest_owned(app, "/api/v1", todos));
 
     // Attach Tower-style layers (outermost added last)
-    sagada::layer_middleware(app, MW_AUTH);
+    sagada::layer_mw<ApiMw>(app, ApiMw.Auth { token: "secret-token" });
     sagada::layer_cors_permissive(app);
     sagada::layer_normalize_path(app);
     sagada::layer_request_id(app, "x-request-id");
 
     var cfg = sagada::server_config_default();
     cfg.workers = 2;
-    let srv, srv_tids = sagada::start_server(app, "127.0.0.1", 0, cfg, api_worker);
+    let srv, srv_tids = sagada::start(app, sagada::bind_tcp("127.0.0.1", 0), cfg, api_worker);
     print("Sagada REST API listening on 127.0.0.1:", srv.port, "\n");
 
     let ccrt = baguio::coro_runtime_new(1);

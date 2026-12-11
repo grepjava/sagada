@@ -1,31 +1,47 @@
 // examples/hello_world.goose — Concise Axum-style Sagada quickstart on baguio.
-// Builds a Router, starts a multi-core HTTP/1.1 server on an ephemeral port,
-// sends live requests over loopback TCP, prints responses, and shuts down cleanly.
+// Uses a route enum with per-variant `sagada::handle` functions, typed path
+// parameters, heterogeneous `IntoResponse` return types, and unified `bind_tcp`.
 import std;
 import baguio from "../../baguio";
 import sagada from "..";
 
-const R_ROOT: i64   = 1;
-const R_HELLO: i64  = 2;
-const R_HEALTH: i64 = 3;
+struct Greeting {
+    greeting: u8[..96],
+}
 
-fn dispatch(ctx: sagada::Context) -> sagada::Response {
-    let hid = sagada::handler_id(ctx);
-    if hid == R_ROOT {
-        return sagada::text("Hello from Sagada + Baguio!");
-    }
-    if hid == R_HELLO {
-        let name, _ = sagada::path_param(ctx, "name");
-        return sagada::json_raw(str("{\"greeting\":\"Hello, ", name[..], "!\"}")[..]);
-    }
-    if hid == R_HEALTH {
-        return sagada::json_raw("{\"status\":\"ok\"}");
-    }
-    return sagada::not_found("Not Found");
+struct Health {
+    status: u8[..16],
+}
+
+enum App {
+    Root,
+    Hello { name: u8[..64] },
+    Health,
+}
+
+fn sagada::handle(r: App.Root, ctx: sagada::Context) -> const u8[:] {
+    let _ = r;
+    let _ = ctx;
+    return "Hello from Sagada + Baguio!";
+}
+
+fn sagada::handle(r: App.Hello, ctx: sagada::Context) -> Greeting {
+    let _ = ctx;
+    var g = Greeting { greeting: [] };
+    g.greeting.append("Hello, ");
+    g.greeting.append(r.name[..]);
+    g.greeting.append("!");
+    return g;
+}
+
+fn sagada::handle(r: App.Health, ctx: sagada::Context) -> Health {
+    let _ = r;
+    let _ = ctx;
+    return Health { status: "ok" };
 }
 
 thread_fn worker(rt: baguio::CoroRuntime, wid: i64) {
-    sagada::run_worker(rt, wid, dispatch);
+    sagada::run_routes<App>(rt, wid);
 }
 
 fn demo_path(idx: i64) -> const u8[:] {
@@ -91,14 +107,14 @@ thread_fn demo_worker(rt: baguio::CoroRuntime, wid: i64) {
 
 fn main() {
     let app = sagada::router_new();
-    let _ = sagada::get(app, "/", R_ROOT);
-    let _ = sagada::get(app, "/hello/:name", R_HELLO);
-    let _ = sagada::get(app, "/health", R_HEALTH);
+    let _ = sagada::get<App>(app, "/", "Root");
+    let _ = sagada::get<App>(app, "/hello/:name", "Hello");
+    let _ = sagada::get<App>(app, "/health", "Health");
     sagada::layer_request_id(app, "x-request-id");
 
     var cfg = sagada::server_config_default();
     cfg.workers = 2;
-    let srv, srv_tids = sagada::start_server(app, "127.0.0.1", 0, cfg, worker);
+    let srv, srv_tids = sagada::start(app, sagada::bind_tcp("127.0.0.1", 0), cfg, worker);
     print("Sagada hello_world listening on 127.0.0.1:", srv.port, "\n");
 
     let ccrt = baguio::coro_runtime_new(1);

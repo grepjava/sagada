@@ -2,7 +2,7 @@
 
 An Axum-inspired ergonomic async web framework for [The Goose Programming Language](https://github.com/aardappel/goose), built on top of [`baguio`](../baguio) as its Tokio-style work-stealing async runtime.
 
-`sagada` pairs a zero-warning C11 HTTP/1.1, HTTP/2 (RFC 9113 + HPACK), HTTP/3 (RFC 9114 + QUIC v1 RFC 9000/9001/9002 + QPACK RFC 9204 + RFC 9221/9297 Datagrams), WebTransport over HTTP/3, TLS 1.3 (ALPN/SNI memory BIOs), radix-tree routing, state, crypto/GZIP, RFC 6455 WebSocket, and RUFH resumable-upload engine (compiled automatically via Goose's package build sidecar [`sagada.build`](sagada.build)) with idiomatic Goose APIs for routing, extractors, responses, Tower-HTTP middleware layers, multi-core TCP & Unix domain socket HTTP/1.1 servers, async `coro fn` handlers, chunked streaming, RUFH resumable uploads, compression, signed/encrypted cookies, WebSockets, SSE, static file serving, and in-memory testing.
+`sagada` pairs a zero-warning C11 HTTP/1.1, HTTP/2 (RFC 9113 + HPACK), HTTP/3 (RFC 9114 + QUIC v1 RFC 9000/9001/9002 + QPACK RFC 9204 + RFC 9221/9297 Datagrams), WebTransport over HTTP/3, TLS 1.3 (ALPN/SNI memory BIOs), radix-tree routing, state, crypto/GZIP, RFC 6455 WebSocket, and RUFH resumable-upload engine (compiled automatically via Goose's package build sidecar [`sagada.build`](sagada.build)) with idiomatic Goose APIs for per-handler route enums, typed path/query/form/JSON extractors with short-circuiting rejections, extensible `IntoResponse` and chainable response builders, Tower-HTTP & enum middleware layers, typed shared state/extensions, unified multi-transport servers (`bind_tcp`/`bind_unix`/`bind_h2c`/`bind_tls`/`bind_h3`), async `coro fn` handlers, chunked streaming, RUFH resumable uploads, compression, signed/encrypted cookies, WebSockets, SSE, static file serving, and in-memory testing.
 
 ---
 
@@ -39,13 +39,13 @@ All networking, event loops, work-stealing scheduling, buffered I/O, timers, can
                      │  RequestId • Trace • CORS   │
                      │  BodyLimit • Timeout (504)  │
                      │  RateLimit • Concurrency    │
-                     │  NormalizePath • Custom MW  │
+                     │  NormalizePath • Enum MW    │
                      └──────────────┬──────────────┘
                                     │
            ┌────────────────────────┼────────────────────────┐
            ▼                        ▼                        ▼
-   Sync `fn` Handler       Async `coro fn` Handler    Upgraded Streams
-   (zero boilerplate)      (timers, channels, fs)     (WebSocket / SSE)
+   Route Enum `handle`     Async `coro fn` Handler    Upgraded Streams
+   (typed Path/Json/Query) (timers, channels, fs)     (WebSocket / SSE)
 ```
 
 ---
@@ -54,16 +54,16 @@ All networking, event loops, work-stealing scheduling, buffered I/O, timers, can
 
 | Axum / Tower Concept | Sagada Equivalent | Module |
 |---|---|---|
-| `Router::new()` / `.route()` / `get`/`post`/… | `router_new()`, `get()`, `post()`, `put()`, `patch()`, `delete()`, `head()`, `options()`, `any()` | [`router.goose`](router.goose) |
-| `:id`, `{id}`, `*path`, `{*path}` | Native radix tree (static > param > wildcard backtracking) | [`src/sagada_router.c`](src/sagada_router.c) |
-| `.nest()` / `.merge()` / `.fallback()` | `nest()`, `merge()`, `fallback()`, `method_not_allowed()` | [`router.goose`](router.goose) |
+| `Router::new()` / `.route()` / `get(handler)` | `enum Api { ... }` + per-variant `fn sagada::handle(r: Api.Variant, ctx)` (compile-time exhaustive), `route<E>()`, `get<E>()`, `post<E>()`, `put<E>()`, `patch<E>()`, `delete<E>()`, `head<E>()`, `options<E>()`, `any<E>()` (plus low-level integer IDs) | [`ergonomics.goose`](ergonomics.goose), [`router.goose`](router.goose) |
+| `:id`, `{id}`, `*path`, `{*path}` & `Path<T>` | Native radix tree (static > param > wildcard backtracking) + typed route-variant path fields (`fill_path_params<V>`, auto `400` on missing/invalid) & `path_param` / `path_param_i64` | [`src/sagada_router.c`](src/sagada_router.c), [`ergonomics.goose`](ergonomics.goose), [`extract.goose`](extract.goose) |
+| `.nest()` / `.merge()` / `.fallback()` | `nest()`, `nest_owned()`, `merge()`, `merge_owned()`, `fallback()`, `fallback<E>()`, `method_not_allowed()`, `method_not_allowed<E>()` | [`router.goose`](router.goose), [`ergonomics.goose`](ergonomics.goose) |
 | Automatic `405` + `Allow` & `HEAD` fallback | Built into router matching & response serializer | [`src/sagada_router.c`](src/sagada_router.c) |
-| `.with_state(Arc<T>)` | `with_state(app, store)` + thread-safe `StateStore` (rwlock KV, counters, handles) | [`state.goose`](state.goose) |
-| `Path<T>`, `Query<T>`, `HeaderMap`, `TypedHeader` | `path_param`, `path_param_i64`, `query_param`, `query_param_i64`, `header`, `bearer_token`, `basic_auth`, `cookie` | [`extract.goose`](extract.goose) |
-| `Json<T>`, `Form<T>`, `Multipart`, `Bytes`, `Extension<T>` | `extract_json<T>`, `extract_json_body`, `json_response`, `json_rejection` (415/413/400/422/500), `form_param`, `multipart_*`, `body_bytes`, `ext_set`/`ext_get` | [`extract.goose`](extract.goose), [`json_codec.goose`](json_codec.goose) |
-| `IntoResponse` (`Html`, `Json`, `Redirect`, status tuples) | `text`, `html`, `json_raw`, `bytes`, `status`, `no_content`, `redirect_*`, `error_json`, `with_header`, `set_cookie` | [`response.goose`](response.goose) |
-| `tower_http` layers + `.layer()` / `.route_layer()` | `layer_request_id`, `layer_trace`, `layer_cors*`, `layer_body_limit`, `layer_timeout_ms`, `layer_concurrency_limit`, `layer_rate_limit`, `layer_set_header*`, `layer_normalize_path`, `layer_middleware`, plus `route_layer_*` | [`router.goose`](router.goose), [`middleware.goose`](middleware.goose) |
-| `axum::serve` + graceful shutdown | `start_server`, `start_async_server`, `stop_server`, `serve`, `serve_with_shutdown`, `serve_async_with_shutdown` | [`server.goose`](server.goose) |
+| `.with_state(Arc<T>)` / `State<T>` | `with_state(app, store)` + thread-safe `StateStore` (`state_put<T>` / `state_get_typed<T>`, `state_put_json` / `state_get_json`, rwlock KV, counters, handles) | [`state.goose`](state.goose), [`ergonomics.goose`](ergonomics.goose) |
+| `Query<T>`, `Form<T>`, `HeaderMap`, `TypedHeader` | `query<T>` / `extract_query<T>` (400/413), `form<T>` / `extract_form<T>` (415/413/422) with defaults, `Nullable<T>`, and repeated-key arrays; plus `query_param*`, `form_param*`, `header`, `bearer_token`, `basic_auth`, `cookie` | [`ergonomics.goose`](ergonomics.goose), [`extract.goose`](extract.goose) |
+| `Json<T>`, `?` rejections, `Multipart`, `Bytes`, `Extension<T>` | Short-circuiting `json<T>` / `json_enum<E>` / `reject(...)`, `extract_json<T>`, `json_response`, `json_rejection` (415/413/400/422/500), `multipart_*`, `body_bytes`, `ext_put<T>` / `ext_get_typed<T>` / `ext_put_json` / `ext_get_json` | [`ergonomics.goose`](ergonomics.goose), [`extract.goose`](extract.goose), [`json_codec.goose`](json_codec.goose) |
+| `IntoResponse` (`Html`, `Json`, `Redirect`, `(StatusCode, T)`) | Extensible `into_response(...)` (heterogeneous return types per variant + custom `fn sagada::into_response(v: MyType)`), `StatusBody<T>` / `reply` / `created`, chainable UFCS builders (`.status()`, `.header()`, `.add_header()`, `.cookie()`, `.body()`, `.close()`), `text`, `html`, `json_raw`, `bytes`, `no_content`, `redirect_*`, `error_json` | [`response.goose`](response.goose) |
+| `tower_http` layers + `.layer()` / `.route_layer()` | `layer_request_id`, `layer_trace`, `layer_cors*`, `layer_body_limit`, `layer_timeout_ms`, `layer_concurrency_limit`, `layer_rate_limit`, `layer_set_header*`, `layer_normalize_path`, enum middleware (`layer_mw<Mw>`, `route_layer_mw<Mw>`, `sagada::before`, `sagada::after`, `run_routes_mw<E, Mw>`), plus `route_layer_*` | [`router.goose`](router.goose), [`middleware.goose`](middleware.goose), [`ergonomics.goose`](ergonomics.goose) |
+| `axum::serve` + graceful shutdown | Unified `BindSpec` (`bind_tcp`, `bind_unix`, `bind_h2c`, `bind_tls`, `bind_h3`) with `start` / `serve`, `stop_server`, `run_routes*` (HTTP/1.1, h2c, TLS, H3), plus `start_async_server` / `serve_async_with_shutdown` | [`server.goose`](server.goose), [`ergonomics.goose`](ergonomics.goose) |
 | `axum::extract::ws::WebSocketUpgrade` | `ws_begin_upgrade`, `ws_try_next`, `ws_wait_readable`, `ws_try_flush`, `ws_wait_writable`, `ws_payload`, `ws_queue_*` | [`ws.goose`](ws.goose) |
 | `axum::response::Sse` | `sse_begin`, `sse_queue_event`, `sse_queue_data`, `sse_queue_comment`, `sse_try_flush`, `sse_wait_writable` | [`sse.goose`](sse.goose) |
 | `tower_http::services::ServeDir` / `ServeFile` | `serve_dir`, `serve_file`, `static_fs_start` + `static_fs_finish` (async via `baguio::fs_read`), ETag/304, Range/206/416, traversal guard | [`static_files.goose`](static_files.goose) |
@@ -71,52 +71,101 @@ All networking, event loops, work-stealing scheduling, buffered I/O, timers, can
 | IETF **RUFH** (`draft-ietf-httpbis-resumable-upload`) | `RufhStore`, `rufh_dispatch`, `rufh_queue_104` (`104`), `POST`/`HEAD`/`PATCH`/`DELETE`, atomic `.part`→`.done`, TTL sweep | [`rufh.goose`](rufh.goose), [`src/sagada_rufh.c`](src/sagada_rufh.c) |
 | `tower_http::compression` (`gzip`/`deflate`) | `layer_compression`, `layer_compression_min_bytes`, `gzip_*`, `deflate_*`, `Vary: Accept-Encoding` | [`compression.goose`](compression.goose) |
 | `axum_extra::extract::cookie::{Signed,Private}CookieJar` | `set_signed_cookie`, `signed_cookie*` (HMAC-SHA256), `set_private_cookie`, `private_cookie*` (ChaCha20-Poly1305 + AAD + key rotation) | [`cookies.goose`](cookies.goose), [`src/sagada_crypto_gzip.c`](src/sagada_crypto_gzip.c) |
-| Unix Domain Socket HTTP/1.1 server | `start_unix_server`, `start_async_unix_server`, `serve_unix_with_shutdown` on `baguio::UnixListener` | [`server.goose`](server.goose) |
-| `axum-server` TLS 1.3 + ALPN (`h2` / `http/1.1`) | `tls_server_new*`, `tls_reload` (zero-downtime), `tls_generate_self_signed`, `start_tls_server` (auto-negotiates `h2` & `http/1.1` on same port) | [`tls.goose`](tls.goose), [`src/sagada_tls.c`](src/sagada_tls.c) |
-| `hyper` HTTP/2 (RFC 9113 + HPACK RFC 7541) | `H2Conn`, `HpackCodec`, `start_h2c_server`, multiplexed streams, flow control, `GOAWAY`, `104` interim `HEADERS` | [`http2.goose`](http2.goose), [`src/sagada_h2.c`](src/sagada_h2.c) |
-| HTTP/3 (RFC 9114 + QUIC v1 + QPACK RFC 9204) | `QuicEndpoint`/`QuicConn`, `H3Server`/`H3Conn`, `QpackCodec`, `start_h3_server` on `baguio::UdpSocket`, PTO loss recovery, connection migration, `layer_alt_svc`, HTTP/3 `104` RUFH | [`quic.goose`](quic.goose), [`http3.goose`](http3.goose), [`src/sagada_quic.c`](src/sagada_quic.c), [`src/sagada_h3.c`](src/sagada_h3.c) |
+| Unix Domain Socket HTTP/1.1 server | `bind_unix(path)` with `start`/`serve` (or `start_unix_server` / `start_async_unix_server`) on `baguio::UnixListener` | [`server.goose`](server.goose) |
+| `axum-server` TLS 1.3 + ALPN (`h2` / `http/1.1`) | `tls_server_new*`, `tls_reload` (zero-downtime), `tls_generate_self_signed`, `bind_tls(addr, port, tls)` + `run_tls_routes*` (auto-negotiates `h2` & `http/1.1` on same port) | [`tls.goose`](tls.goose), [`src/sagada_tls.c`](src/sagada_tls.c) |
+| `hyper` HTTP/2 (RFC 9113 + HPACK RFC 7541) | `H2Conn`, `HpackCodec`, `bind_h2c(addr, port)` + `run_h2c_routes*`, multiplexed streams, flow control, `GOAWAY`, `104` interim `HEADERS` | [`http2.goose`](http2.goose), [`src/sagada_h2.c`](src/sagada_h2.c) |
+| HTTP/3 (RFC 9114 + QUIC v1 + QPACK RFC 9204) | `QuicEndpoint`/`QuicConn`, `H3Server`/`H3Conn`, `QpackCodec`, `bind_h3(addr, port, tls)` + `run_h3_routes*` on `baguio::UdpSocket`, PTO loss recovery, connection migration, `layer_alt_svc`, HTTP/3 `104` RUFH | [`quic.goose`](quic.goose), [`http3.goose`](http3.goose), [`src/sagada_quic.c`](src/sagada_quic.c), [`src/sagada_h3.c`](src/sagada_h3.c) |
 | WebTransport over HTTP/3 (`draft-ietf-webtrans-http3`) | `WtSession`, Extended `CONNECT`, bi/uni streams (`0x41`/`0x54`), RFC 9297 datagrams, `DRAIN`/`CLOSE` capsules, `run_h3_wt_worker` | [`webtransport.goose`](webtransport.goose), [`src/sagada_h3.c`](src/sagada_h3.c) |
 | Prometheus `/metrics`, W3C `traceparent`, JSON logs | `prometheus_handler`, `baguio_render_prometheus`, `layer_trace_context`, `layer_trace_json*`, `AccessLogSink` | [`observability.goose`](observability.goose), [`src/sagada_obs.c`](src/sagada_obs.c) |
-| `tower::ServiceExt::oneshot` | `oneshot_req`, `test_get`, `test_post`, `test_post_json`, `test_request`, `http_client_*` | [`testing.goose`](testing.goose) |
+| `tower::ServiceExt::oneshot` | `oneshot_routes<E>`, `oneshot_routes_mw<E, Mw>`, `test_routes_get`, `test_routes_post_json`, `test_routes_post_form`, `oneshot_req`, `test_get`, `test_post`, `test_post_json`, `http_client_*` | [`testing.goose`](testing.goose), [`ergonomics.goose`](ergonomics.goose) |
 
 ---
 
 ## Quickstart
 
-### 1. Sync HTTP/1.1 Server
+### 1. Ergonomic Sync HTTP/1.1 Server (Route Enum, Typed Extractors & Enum Middleware)
+
+Define one enum variant per route (with typed path parameters as variant fields), one `sagada::handle` function per variant (enforced exhaustively at compile time), and return any `IntoResponse` type (`Response`, strings, `i64` status codes, `StatusBody<T>`, or any JSON-serializable struct):
 
 ```goose
 import std;
 import baguio from "../baguio";
 import sagada from "../sagada";
 
-const R_HELLO: i64 = 1;
+struct Todo      { id: i64 = 0, title: u8[..128] = [], done: bool = false }
+struct NewTodo   { title: u8[..128] }
+struct ListQuery { page: i64 = 1, limit: i64 = 20 }
 
-fn dispatch(ctx: sagada::Context) -> sagada::Response {
-    if sagada::handler_id(ctx) == R_HELLO {
-        let name, _ = sagada::path_param(ctx, "name");
-        return sagada::json_raw(str("{\"hello\":\"", name[..], "\"}")[..]);
+enum Api {
+    Health,
+    CreateTodo,
+    GetTodo { id: i64 },
+}
+
+enum ApiMw {
+    Auth { token: u8[..64] },
+}
+
+fn sagada::before(m: ApiMw.Auth, ctx: sagada::Context) -> sagada::Response {
+    let tok, ok = sagada::bearer_token(ctx);
+    if !ok || tok[..] != m.token[..] {
+        return sagada::error_json(sagada::STATUS_UNAUTHORIZED, "unauthorized");
     }
-    return sagada::not_found("Not Found");
+    return sagada::mw_continue();
+}
+
+fn sagada::handle(r: Api.Health, ctx: sagada::Context) -> const u8[:] {
+    let _ = r; let _ = ctx;
+    return "ok";
+}
+
+fn sagada::handle(r: Api.CreateTodo, ctx: sagada::Context) -> sagada::Response {
+    let _ = r;
+    let body = sagada::json<NewTodo>(ctx);   // auto 415 / 413 / 400 / 422 on failure
+    if body.title.len == 0 {
+        sagada::reject(sagada::STATUS_UNPROCESSABLE_ENTITY, "missing title");
+    }
+    let id = sagada::state_incr(ctx.state, "next_id");
+    let todo = Todo { id: id, title: body.title, done: false };
+    sagada::state_put(ctx.state, str("todo:", id), todo);
+    return sagada::json_response(sagada::STATUS_CREATED, todo)
+        .header("Location", str("/todos/", id));
+}
+
+fn sagada::handle(r: Api.GetTodo, ctx: sagada::Context) -> Todo {
+    let _q = sagada::query<ListQuery>(ctx);  // auto 400 on invalid query params
+    let todo, found = sagada::state_get_typed<Todo>(ctx.state, str("todo:", r.id));
+    if !found { sagada::reject(sagada::STATUS_NOT_FOUND, "todo not found"); }
+    return todo;                             // auto 200 application/json via IntoResponse
 }
 
 thread_fn worker(rt: baguio::CoroRuntime, wid: i64) {
-    sagada::run_worker(rt, wid, dispatch);
+    sagada::run_routes_mw<Api, ApiMw>(rt, wid);
 }
 
 fn main() {
+    let store = sagada::state_new();
     let app = sagada::router_new();
-    let _ = sagada::get(app, "/hello/:name", R_HELLO);
+    sagada::with_state(app, store);
+    let _ = sagada::get<Api>(app, "/health", "Health");
+    let _ = sagada::post<Api>(app, "/todos", "CreateTodo");
+    let _ = sagada::get<Api>(app, "/todos/:id", "GetTodo");
+    sagada::layer_mw<ApiMw>(app, ApiMw.Auth { token: "secret-token" });
     sagada::layer_request_id(app, "x-request-id");
 
     var cfg = sagada::server_config_default();
     cfg.workers = 4;
-    sagada::serve(app, "127.0.0.1", 8080, cfg, worker);
+    sagada::serve(app, sagada::bind_tcp("127.0.0.1", 8080), cfg, worker);
     sagada::router_destroy(app);
+    sagada::state_destroy(store);
 }
 ```
 
+> **Note:** You can also use `run_routes<Api>` when you don't need custom enum middleware, `run_h2c_routes*` / `run_tls_routes*` / `run_h3_routes*` for HTTP/2, TLS 1.3+ALPN, and HTTP/3, or `oneshot_routes<Api>` / `test_routes_get<Api>` for zero-socket unit tests.
+
 ### 2. Async `coro fn` Handlers (Timers, Channels, WebSockets, SSE, Async FS)
+
+For handlers that suspend across `baguio::Wait` events, use `start_async_server` / `run_async_worker` with a `coro fn` dispatcher (and the non-throwing `extract_json` / `extract_query` / `extract_form` APIs, as Goose forbids `return ... from` targeting coroutines):
 
 ```goose
 coro fn async_dispatch(ctx: sagada::Context) -> sagada::Response
@@ -162,12 +211,13 @@ sagada/
 ├── sagada.goose           # Package entry point (re-exports all modules + imports baguio)
 ├── http.goose             # HTTP methods, status codes, Request/Response/Context handles & FFI
 ├── state.goose            # Thread-safe StateStore, RateLimiter, ServerMetrics
-├── response.goose         # Ergonomic response builders, redirects, cookies, JSON errors
+├── response.goose         # IntoResponse, StatusBody<T>, chainable UFCS builders, redirects, cookies
 ├── extract.goose          # Path, Query, Header, Auth, Cookie, Body, Json, Form, Multipart, Ext
 ├── json_codec.goose       # Generic typed JSON serializer/deserializer (reflection-based)
-├── router.goose           # Radix-tree Router, nest/merge/fallback, Tower-HTTP layers
-├── middleware.goose       # Onion-model layer execution & custom middleware pipeline
-├── server.goose           # Multi-core HTTP/1.1, Unix, h2c, TLS 1.3+ALPN & HTTP/3+WT servers
+├── router.goose           # Radix-tree Router, nest/nest_owned/merge/merge_owned/fallback, layers
+├── middleware.goose       # Onion-model layer execution & custom/enum middleware pipeline
+├── ergonomics.goose       # Route enums, typed Path/Query/Form, short-circuit json/reject, typed State/Ext, enum MW, run_routes*
+├── server.goose           # Unified BindSpec + multi-core HTTP/1.1, Unix, h2c, TLS 1.3+ALPN & HTTP/3+WT servers
 ├── tls.goose              # Non-blocking TLS 1.3, ALPN, SNI & zero-downtime cert reload
 ├── http2.goose            # RFC 9113 HTTP/2 multiplexed streams & RFC 7541 HPACK codec
 ├── quic.goose             # RFC 9000/9001/9002/9221 QUIC v1 transport on baguio::UdpSocket
@@ -196,17 +246,17 @@ sagada/
 │   ├── sagada_h3.c        # RFC 9114 HTTP/3, RFC 9204 QPACK, RFC 9297 Datagrams & WebTransport
 │   └── sagada_obs.c       # W3C Trace Context (traceparent/tracestate), JSON logs & AccessLogSink
 ├── examples/
-│   ├── hello_world.goose  # Concise quickstart with live loopback requests
-│   ├── rest_api.goose     # Nested `/api/v1` JSON CRUD API + Bearer auth + StateStore
-│   ├── websocket_chat.goose # Live WebSocket echo + SSE stream on async server
-│   ├── webtransport_server.goose # Live HTTP/3 + WebTransport bi-stream & datagram echo demo
-│   ├── observability_server.goose # Prometheus /metrics + W3C traceparent + JSON access log demo
-│   └── http_bench.goose   # Multi-core keep-alive throughput benchmark
+│   ├── hello_world.goose          # Concise route-enum quickstart with live loopback requests
+│   ├── rest_api.goose             # Nested `/api/v1` CRUD API: route enum, `json<T>`, `reject`, `ApiMw`, typed `StateStore`
+│   ├── websocket_chat.goose       # Live WebSocket echo + SSE stream on async `coro fn` server
+│   ├── webtransport_server.goose  # Live HTTP/3 + WebTransport bi-stream & datagram echo demo
+│   ├── observability_server.goose # Prometheus `/metrics` + W3C `traceparent` + JSON access log demo
+│   └── http_bench.goose           # Multi-core keep-alive plaintext & typed-JSON throughput benchmark
 └── test/
-    ├── run_tests.sh       # Automated runner for all 17 Goose test suites
+    ├── run_tests.sh       # Automated runner for all 18 Goose test suites
     ├── run_sanitizers.sh  # Strict C11 warning/hardening + UBSan/ASan/TSan audit
     ├── c_audit.c          # Standalone multi-threaded C11 engine stress harness
-    └── test_*.goose       # 17 comprehensive unit, integration, protocol, and soak suites
+    └── test_*.goose       # 18 comprehensive unit, integration, protocol, ergonomics, and soak suites
 ```
 
 ---
@@ -225,12 +275,12 @@ Measured on Linux x86\_64 using [`examples/http_bench.goose`](examples/http_benc
 ## Running Tests & Audits
 
 ```bash
-# Run all 16 Goose unit, protocol, integration, WebSocket, SSE, static-file, and soak suites
+# Run all 18 Goose unit, protocol, integration, WebSocket, SSE, static-file, ergonomics, and soak suites
 bash test/run_tests.sh
 
 # Run strict C11 warning/hardening audit (-Wall -Wextra -Werror -Wpedantic -Wshadow) + UBSan/ASan/TSan
 bash test/run_sanitizers.sh
 
 # Build & run any example
-goose build examples/rest_api.goose -o /tmp/rest_api && /tmp/rest_api
+goose build examples/rest_api.goose -o ./rest_api && ./rest_api
 ```

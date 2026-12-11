@@ -157,6 +157,20 @@ fn state_get_handle(s: StateStore, key: const u8[:]) -> u64, bool {
     return h, ok;
 }
 
+// `u8[>..]` convenience overloads (eliminates `[..]` boilerplate at call sites)
+fn state_set(s: StateStore, key: const u8[>..], val: const u8[:])      { sagada_state_set_str(s.handle, key[..], val); }
+fn state_set(s: StateStore, key: const u8[:], val: const u8[>..])      { sagada_state_set_str(s.handle, key, val[..]); }
+fn state_set(s: StateStore, key: const u8[>..], val: const u8[>..])    { sagada_state_set_str(s.handle, key[..], val[..]); }
+fn state_get(s: StateStore, key: const u8[>..]) -> u8[>..], bool       { return state_get(s, key[..]); }
+fn state_remove(s: StateStore, key: const u8[>..]) -> bool             { return sagada_state_remove_str(s.handle, key[..]); }
+fn state_contains(s: StateStore, key: const u8[>..]) -> bool           { return sagada_state_contains_str(s.handle, key[..]); }
+fn state_set_i64(s: StateStore, key: const u8[>..], val: i64)          { sagada_state_set_i64(s.handle, key[..], val); }
+fn state_get_i64(s: StateStore, key: const u8[>..]) -> i64, bool       { return state_get_i64(s, key[..]); }
+fn state_incr(s: StateStore, key: const u8[>..], delta: i64) -> i64    { return sagada_state_incr(s.handle, key[..], delta); }
+fn state_incr(s: StateStore, key: const u8[>..]) -> i64                { return sagada_state_incr(s.handle, key[..], 1); }
+fn state_set_handle(s: StateStore, key: const u8[>..], h: u64)         { sagada_state_set_handle(s.handle, key[..], h); }
+fn state_get_handle(s: StateStore, key: const u8[>..]) -> u64, bool    { return state_get_handle(s, key[..]); }
+
 // ============================================================================
 // Token-Bucket RateLimiter API
 // ============================================================================

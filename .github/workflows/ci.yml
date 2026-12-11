@@ -70,7 +70,7 @@ jobs:
         run: bash test/run_sanitizers.sh
 
   goose-suites-linux:
-    name: Linux Full Goose Test Suite (17 suites + examples)
+    name: Linux Full Goose Test Suite (18 suites + examples)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sagada
@@ -108,7 +108,7 @@ jobs:
           echo "GOOSE_STDLIB=$STDLIB_DIR" >> "$GITHUB_ENV"
           echo "installed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Run all 17 Sagada Goose test suites
+      - name: Run all 18 Sagada Goose test suites
         if: steps.goose.outputs.installed == 'true'
         working-directory: sagada
         run: bash test/run_tests.sh

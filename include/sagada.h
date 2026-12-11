@@ -123,6 +123,8 @@ void     sagada_req_fcache_mark_ready(uint64_t req_h);
 bool     sagada_req_fcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val);
 bool     sagada_req_fcache_overflow(uint64_t req_h);
 bool     sagada_req_fcache_get(uint64_t req_h, sagada_bytes_t key, gs_rref out);
+int64_t  sagada_req_fcache_count_for(uint64_t req_h, sagada_bytes_t key);
+bool     sagada_req_fcache_get_at(uint64_t req_h, sagada_bytes_t key, int64_t idx, gs_rref out);
 
 bool     sagada_req_mcache_ready(uint64_t req_h);
 void     sagada_req_mcache_mark_ready(uint64_t req_h);
@@ -183,6 +185,10 @@ bool     sagada_req_ext_get(uint64_t req_h, sagada_bytes_t key, gs_rref out);
 void     sagada_req_ext_set_i64(uint64_t req_h, sagada_bytes_t key, int64_t val);
 bool     sagada_req_ext_get_i64(uint64_t req_h, sagada_bytes_t key, int64_t *val_out);
 
+/* Transient borrowed middleware configuration bytes (valid during custom middleware call) */
+void     sagada_req_set_mw_cfg(uint64_t req_h, sagada_bytes_t cfg);
+void     sagada_req_mw_cfg(uint64_t req_h, gs_rref out);
+
 /* Response Handle API */
 uint64_t sagada_resp_create(int64_t status);
 void     sagada_resp_destroy(uint64_t resp_h);
@@ -232,6 +238,8 @@ uint64_t sagada_router_state(uint64_t router_h);
 /* Attach layers to router (applies to all routes) or to a specific route_id (route_id > 0).
  * Layers added later wrap layers added earlier (exact Tower/Axum outer-to-inner semantics!). */
 void     sagada_router_add_custom_layer(uint64_t router_h, int64_t route_id, int64_t mw_id);
+void     sagada_router_add_custom_layer_data(uint64_t router_h, int64_t route_id, int64_t mw_id,
+                                             sagada_bytes_t data);
 void     sagada_router_add_request_id_layer(uint64_t router_h, int64_t route_id,
                                             sagada_bytes_t header_name);
 void     sagada_router_add_trace_layer(uint64_t router_h, int64_t route_id, bool enabled);

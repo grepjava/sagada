@@ -1,13 +1,22 @@
-// examples/observability_server.goose — Runnable Phase 10 Observability Demo:
+// examples/observability_server.goose — Runnable Observability Demo:
 //   - Built-in Prometheus `/metrics` endpoint combining `ServerMetrics` + `baguio::Runtime` telemetry
 //   - W3C Trace Context Level 1 (`traceparent` / `tracestate`) propagation
 //   - Structured RFC 8259 JSON access logs via `layer_trace_json_with_sink`
+//   - Route enum dispatch (`ObsRoutes`) with typed JSON `IntoResponse`
 import std;
 import baguio from "../../baguio";
 import sagada from "..";
 
-const R_HELLO: i64   = 1;
-const R_METRICS: i64 = 2;
+struct TraceHello {
+    hello: u8[..16],
+    trace_id: u8[..64],
+    span_id: u8[..32],
+}
+
+enum ObsRoutes {
+    Hello,
+    Metrics,
+}
 
 fn bg_job(ctx: baguio::WorkerContext&) {
     baguio::complete_raw(ctx, ctx.arg0 + 1);
@@ -17,30 +26,23 @@ thread_fn bg_worker(rt: baguio::Runtime, wid: i64) {
     baguio::run_raw_worker(rt, wid, bg_job);
 }
 
-fn handler(ctx: sagada::Context) -> sagada::Response {
-    match ctx.handler_id {
-        R_HELLO => {
-            let tid = sagada::trace_id(ctx);
-            let sid = sagada::span_id(ctx);
-            var out: u8[>..] = [];
-            out.append("{\"hello\":\"sagada\",\"trace_id\":\"");
-            out.append(tid[..]);
-            out.append("\",\"span_id\":\"");
-            out.append(sid[..]);
-            out.append("\"}");
-            return sagada::json_raw(sagada::STATUS_OK, out[..]);
-        },
-        R_METRICS => {
-            return sagada::prometheus_handler(ctx);
-        },
-        _ => {
-            return sagada::not_found("not found");
-        },
-    }
+fn sagada::handle(r: ObsRoutes.Hello, ctx: sagada::Context) -> TraceHello {
+    let _ = r;
+    let tid = sagada::trace_id(ctx);
+    let sid = sagada::span_id(ctx);
+    var out = TraceHello { hello: "sagada", trace_id: [], span_id: [] };
+    out.trace_id.append(tid[..]);
+    out.span_id.append(sid[..]);
+    return out;
+}
+
+fn sagada::handle(r: ObsRoutes.Metrics, ctx: sagada::Context) -> sagada::Response {
+    let _ = r;
+    return sagada::prometheus_handler(ctx);
 }
 
 thread_fn srv_worker(rt: baguio::CoroRuntime, wid: i64) {
-    sagada::run_worker(rt, wid, handler);
+    sagada::run_routes<ObsRoutes>(rt, wid);
 }
 
 coro fn demo_client(crt: baguio::CoroRuntime, port: i64, done: baguio::UnboundedChannel) -> i64
@@ -159,14 +161,14 @@ fn main() {
 
     let app = sagada::router_new();
     sagada::with_state(app, store);
-    let _ = sagada::get(app, "/hello", R_HELLO);
-    let _ = sagada::get(app, "/metrics", R_METRICS);
+    let _ = sagada::get<ObsRoutes>(app, "/hello", "Hello");
+    let _ = sagada::get<ObsRoutes>(app, "/metrics", "Metrics");
     sagada::layer_trace_json_with_sink(app, sink, false);
     sagada::layer_request_id(app);
 
     var cfg = sagada::server_config_default();
     cfg.workers = 2;
-    let srv, srv_tids = sagada::start_server(app, "127.0.0.1", 0, cfg, srv_worker);
+    let srv, srv_tids = sagada::start(app, sagada::bind_tcp("127.0.0.1", 0), cfg, srv_worker);
     print("Sagada Observability Server listening on http://127.0.0.1:", srv.port, "\n");
 
     let cli = baguio::coro_runtime_new(1);

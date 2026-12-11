@@ -282,7 +282,9 @@ fn run_layers_before<M>(ctx: Context, route_id: i64, matched: bool) -> Response,
             if !sagada_req_check_param_limits(ctx.req.handle) {
                 return payload_too_large("Too many request parameters"), i;
             }
+            sagada_req_set_mw_cfg(ctx.req.handle, s1[..]);
             let res = M(ctx, p_i64, MW_BEFORE, mw_continue());
+            sagada_req_set_mw_cfg(ctx.req.handle, "");
             if res.handle != 0 {
                 return res, i;
             }
@@ -331,7 +333,9 @@ fn run_layers_after<M>(ctx: Context, route_id: i64, entered_count: i64,
         s4.resize(0);
         let kind = sagada_router_layer_snapshot(rh, route_id, i, p_i64, p_u64, p_bool, s1, s2, s3, s4);
         if kind == LAYER_CUSTOM {
+            sagada_req_set_mw_cfg(ctx.req.handle, s1[..]);
             res = M(ctx, p_i64, MW_AFTER, res);
+            sagada_req_set_mw_cfg(ctx.req.handle, "");
             if res.handle != 0 && sagada_req_any_cache_overflow(ctx.req.handle) {
                 res = mw_swap_param_overflow_413(res);
             }

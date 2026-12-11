@@ -40,6 +40,7 @@ TESTS=(
     test/test_webtransport.goose
     test/test_observability.goose
     test/test_typed_json.goose
+    test/test_ergonomics.goose
 )
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sagada_tests.XXXXXX")"

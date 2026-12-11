@@ -4,13 +4,18 @@ import std;
 import baguio from "../../baguio";
 import sagada from "..";
 
-const H_INDEX: i64 = 1;
+enum WtApp {
+    Index,
+}
+
+fn sagada::handle(r: WtApp.Index, ctx: sagada::Context) -> const u8[:] {
+    let _ = r;
+    let _ = ctx;
+    return "Sagada HTTP/3 + WebTransport Server!";
+}
 
 fn app_dispatch(ctx: sagada::Context) -> sagada::Response {
-    if sagada::handler_id(ctx) == H_INDEX {
-        return sagada::text("Sagada HTTP/3 + WebTransport Server!");
-    }
-    return sagada::not_found("Not Found");
+    return sagada::dispatch_routes<WtApp>(ctx);
 }
 
 fn wt_echo_handler(h3: sagada::H3Conn, state: sagada::StateStore) {
@@ -142,7 +147,7 @@ fn main() {
     let r = sagada::router_new();
     let st = sagada::state_new();
     sagada::with_state(r, st);
-    let _ = sagada::get(r, "/", H_INDEX);
+    let _ = sagada::get<WtApp>(r, "/", "Index");
     sagada::layer_alt_svc(r, 4433, 86400);
 
     let cert, key, ok = sagada::tls_generate_self_signed("localhost");
@@ -152,7 +157,7 @@ fn main() {
 
     var cfg = sagada::server_config_default();
     cfg.workers = 1;
-    let srv, tids = sagada::start_h3_server(r, sctx, "127.0.0.1", 0, cfg, srv_worker);
+    let srv, tids = sagada::start(r, sagada::bind_h3("127.0.0.1", 0, sctx), cfg, srv_worker);
     print("Sagada HTTP/3 + WebTransport listening on udp://127.0.0.1:", srv.port, "\n");
 
     let done = baguio::unbounded_channel_new();

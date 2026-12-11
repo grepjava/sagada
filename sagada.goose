@@ -2,8 +2,8 @@
 //
 // Entry module: `import sagada from "<path-or-repo>";`
 // Re-exports all HTTP, Router, Extractor, Response, Middleware, State, Server,
-// WebSocket, Server-Sent Events, Static File Serving, Typed JSON, and Testing
-// APIs under `namespace sagada;`.
+// WebSocket, Server-Sent Events, Static File Serving, Typed JSON, Ergonomics,
+// and Testing APIs under `namespace sagada;`.
 namespace sagada;
 
 import baguio from "../baguio";
@@ -30,3 +30,4 @@ import .static_files;
 import .server;
 import .observability;
 import .testing;
+import .ergonomics;

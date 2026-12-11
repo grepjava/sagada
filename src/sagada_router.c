@@ -422,6 +422,21 @@ void sagada_router_add_custom_layer(uint64_t router_h, int64_t route_id, int64_t
     sg_rwlock_wrunlock(&rt->lock);
 }
 
+void sagada_router_add_custom_layer_data(uint64_t router_h, int64_t route_id, int64_t mw_id,
+                                         sagada_bytes_t data) {
+    if (!router_h) return;
+    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
+    sg_rwlock_wrlock(&rt->lock);
+    sg_layer_t *l = sg_layer_list_push(sg_target_layers(rt, route_id), SAGADA_LAYER_CUSTOM);
+    if (l) {
+        l->i64_param = mw_id;
+        if (data.data && data.len > 0) {
+            sg_buf_set(&l->s1, data.data, data.len);
+        }
+    }
+    sg_rwlock_wrunlock(&rt->lock);
+}
+
 void sagada_router_add_request_id_layer(uint64_t router_h, int64_t route_id,
                                         sagada_bytes_t header_name) {
     if (!router_h) return;
