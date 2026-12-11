@@ -3,6 +3,8 @@
 // datagrams, and DRAIN/CLOSE session capsules (`src/sagada_h3.c`).
 namespace sagada;
 
+import baguio from "../baguio";
+
 import .quic;
 import .http3;
 

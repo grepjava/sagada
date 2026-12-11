@@ -2,6 +2,8 @@
 // (`src/sagada_h3.c`). Runs cleanly over `QuicConn` / `baguio::UdpSocket`.
 namespace sagada;
 
+import baguio from "../baguio";
+
 import .http;
 import .tls;
 import .quic;

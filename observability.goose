@@ -11,7 +11,7 @@ namespace sagada;
 
 import std;
 import json;
-import baguio;
+import baguio from "../baguio";
 import .http;
 import .state;
 import .response;

@@ -2,6 +2,8 @@
 // Auth, Cookie, Body, Json, Form, Multipart, Extension, State, MatchedPath).
 namespace sagada;
 
+import baguio from "../baguio";
+
 import std;
 import json;
 import .http;

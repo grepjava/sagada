@@ -10,7 +10,6 @@
 
 #include "sagada_internal.h"
 
-#include <errno.h>
 
 #ifdef _WIN32
 #include <direct.h>

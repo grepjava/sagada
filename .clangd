@@ -1,0 +1,19 @@
+CompileFlags:
+  Add:
+    - -xc
+    - -std=c11
+    - -Iinclude
+    - -I../include
+    - -Isrc
+    - -I../src
+    - -Itools/clangd
+    - -I../tools/clangd
+    - -Wall
+    - -Wextra
+
+---
+If:
+  PathMatch: .*\.h$
+CompileFlags:
+  Add:
+    - -Wno-unused-function

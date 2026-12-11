@@ -2,6 +2,10 @@
 // (RFC 7541) header compression bindings (`src/sagada_h2.c`).
 namespace sagada;
 
+import baguio from "../baguio";
+
+import .http;
+
 // ============================================================================
 // HTTP/2 Frame Types & Flags (RFC 9113 Section 6)
 // ============================================================================

@@ -3,7 +3,7 @@
 namespace sagada;
 
 import std;
-import baguio;
+import baguio from "../baguio";
 import .http;
 
 // Flat copyable chunked-response stream handle (safe across coro fn yields).

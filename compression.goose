@@ -4,6 +4,8 @@
 // Accept-Encoding q-value response compression middleware.
 namespace sagada;
 
+import baguio from "../baguio";
+
 import std;
 import .http;
 

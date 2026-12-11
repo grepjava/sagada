@@ -4,7 +4,7 @@
 namespace sagada;
 
 import std;
-import baguio;
+import baguio from "../baguio";
 import .http;
 import .state;
 import .response;
