@@ -208,10 +208,70 @@ thread_fn wc_worker(rt: baguio::CoroRuntime, wid: i64) {
     baguio::coro_worker_loop<ws_client>(rt, wid, step_wc);
 }
 
+fn test_ws_decoder_byte_by_byte() {
+    let dec = sagada::sagada_ws_decoder_create(1024 * 1024);
+    var wire: u8[>..] = [];
+    // Fragmented text frame with interleaved Ping + 16-bit payload length + Close
+    sagada::sagada_ws_encode_frame(sagada::WS_TEXT, "hello ", false, true, 0x12345678, wire);
+    sagada::sagada_ws_encode_frame(sagada::WS_PING, "mid", true, true, 0x55667788, wire);
+    sagada::sagada_ws_encode_frame(0, "world!", true, true, 0x9ABCDEF0, wire);
+    var medium: u8[>..] = [];
+    var m: i64 = 0;
+    while m < 200 { medium.push('x'); m += 1; }
+    sagada::sagada_ws_encode_frame(sagada::WS_BINARY, medium[..], true, true, 0xCAFEBABE, wire);
+    sagada::sagada_ws_encode_close(1000, "bye", true, 0x11223344, wire);
+
+    var messages: i64 = 0;
+    var i: i64 = 0;
+    while i < wire.len {
+        sagada::sagada_ws_decoder_feed(dec, wire[i..i + 1]);
+        loop {
+            var code: i64 = 0;
+            var plen: i64 = 0;
+            let kind = sagada::sagada_ws_decoder_poll(dec, code, plen);
+            if kind == sagada::WS_WOULD_BLOCK { break; }
+            assert(kind > 0);
+            var out: u8[>..] = [];
+            sagada::sagada_ws_decoder_payload(dec, out);
+            if messages == 0 {
+                assert(kind == sagada::WS_PING && out[..] == "mid");
+            } else if messages == 1 {
+                assert(kind == sagada::WS_TEXT && plen == 12 && out[..] == "hello world!");
+            } else if messages == 2 {
+                assert(kind == sagada::WS_BINARY && plen == 200 && out[..] == medium[..]);
+            } else if messages == 3 {
+                assert(kind == sagada::WS_CLOSE && code == 1000 && out[..] == "bye");
+            }
+            messages += 1;
+        }
+        i += 1;
+    }
+    assert(messages == 4);
+    sagada::sagada_ws_decoder_destroy(dec);
+
+    // Reject RSV bits and oversized messages
+    let dec2 = sagada::sagada_ws_decoder_create(16);
+    var bad_rsv: u8[2] = [0x91, 0x00];
+    sagada::sagada_ws_decoder_feed(dec2, bad_rsv[..]);
+    var c2: i64 = 0;
+    var l2: i64 = 0;
+    assert(sagada::sagada_ws_decoder_poll(dec2, c2, l2) == sagada::WS_ERROR);
+    sagada::sagada_ws_decoder_destroy(dec2);
+
+    let dec3 = sagada::sagada_ws_decoder_create(16);
+    var big: u8[>..] = [];
+    sagada::sagada_ws_encode_frame(sagada::WS_TEXT, "12345678901234567890", true, false, 0, big);
+    sagada::sagada_ws_decoder_feed(dec3, big[..]);
+    assert(sagada::sagada_ws_decoder_poll(dec3, c2, l2) == sagada::WS_ERROR);
+    sagada::sagada_ws_decoder_destroy(dec3);
+}
+
 fn main() {
     // Verify RFC 6455 §4.2.2 accept key vector directly
     let acc = sagada::ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
     assert(acc[..] == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    test_ws_decoder_byte_by_byte();
 
     let app = sagada::router_new();
     let _ = sagada::get(app, "/ws", R_WS);

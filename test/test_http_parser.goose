@@ -170,5 +170,43 @@ fn main() {
         sagada::response_destroy(r);
     }
 
+    // 6. Byte-by-byte chunked multipart stress test
+    {
+        let req = sagada::request_new();
+        let head = str("POST /api/upload?tag=a%20b&tag=c HTTP/1.1\r\n",
+                       "Host: localhost\r\n",
+                       "Transfer-Encoding: chunked\r\n",
+                       "Content-Type: multipart/form-data; boundary=----B\r\n\r\n");
+        assert(sagada::sagada_req_parse_head(req.handle, head[..], 100, 65536, 8192) == head.len);
+        let chunked = str("35\r\n",
+                          "------B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n",
+                          "\r\n12\r\n",
+                          "HELLO\r\n------B--\r\n",
+                          "\r\n0\r\n\r\n");
+        var rc: i64 = 0;
+        for idx in chunked.len {
+            var c: i64 = 0;
+            rc = sagada::sagada_req_feed_chunked(req.handle, chunked[idx..idx + 1], 1024 * 1024, c);
+            assert(rc >= 0 && c == 1);
+        }
+        assert(rc == 1);
+        let ctx = sagada::Context {
+            req: req,
+            router: sagada::Router { .. },
+            state: sagada::StateStore { .. },
+            metrics: sagada::ServerMetrics { .. },
+            crt: baguio::CoroRuntime { .. },
+            stream: baguio::IoReg { .. },
+            reader: baguio::BufReader { io: baguio::IoReg { .. }, handle: 0 },
+            writer: baguio::BufWriter { io: baguio::IoReg { .. }, handle: 0 },
+            cancel: baguio::CancellationToken { .. },
+            ..
+        };
+        assert(sagada::multipart_count(ctx) == 1);
+        let d0, dok = sagada::multipart_data(ctx, 0);
+        assert(dok && d0[..] == "HELLO");
+        sagada::request_destroy(req);
+    }
+
     print("test_http_parser: ALL PASSED!\n");
 }

@@ -5,6 +5,7 @@ namespace sagada;
 import std;
 import json;
 import .http;
+import .json_codec;
 
 // ============================================================================
 // Core Response Constructors
@@ -77,6 +78,33 @@ fn json_raw(code: i64, body: const u8[:]) -> Response {
     sagada_resp_set_header(r.handle, "Content-Type", "application/json");
     sagada_resp_set_body(r.handle, body);
     return r;
+}
+
+// Serialize any typed value (`struct`, primitive, string, array, `Nullable<T>`,
+// or custom `sagada::json_write` overload) as `application/json` Response.
+fn json_response(val) -> Response {
+    var body: u8[>..] = [];
+    json_write(body, val);
+    return json_raw(STATUS_OK, body[..]);
+}
+
+fn json_response(code: i64, val) -> Response {
+    var body: u8[>..] = [];
+    json_write(body, val);
+    return json_raw(code, body[..]);
+}
+
+// Serialize a top-level externally tagged enum directly as `application/json`.
+fn json_response_enum(val) -> Response {
+    var body: u8[>..] = [];
+    json_write_enum(body, val);
+    return json_raw(STATUS_OK, body[..]);
+}
+
+fn json_response_enum(code: i64, val) -> Response {
+    var body: u8[>..] = [];
+    json_write_enum(body, val);
+    return json_raw(code, body[..]);
 }
 
 fn bytes(body: const u8[:]) -> Response {

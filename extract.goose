@@ -6,6 +6,7 @@ import std;
 import json;
 import .http;
 import .state;
+import .json_codec;
 import .response;
 
 // ============================================================================
@@ -211,26 +212,28 @@ fn body_text(ctx: Context) -> u8[>..] {
     return body_bytes(ctx);
 }
 
+fn json_has_content_type(ctx: Context) -> bool {
+    let ct, has_ct = content_type(ctx);
+    if !has_ct { return false; }
+    if sagada_ascii_istarts_with(ct[..], "application/json") { return true; }
+    if ct.len >= 5 {
+        for i in 0..ct.len - 4 {
+            if ct[i] == '+' && sagada_ascii_istarts_with(ct[i..], "+json") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Extract and validate a JSON request body (exact Axum Json<T> rejection codes):
 //   - Missing or non-JSON Content-Type -> STATUS_UNSUPPORTED_MEDIA_TYPE (415)
 //   - Empty or syntactically invalid JSON -> STATUS_BAD_REQUEST (400)
 //   - Valid JSON -> STATUS_OK (200) + raw JSON body bytes ready for `json::parse` or `json::reader`
 fn extract_json_body(ctx: Context) -> u8[>..], i64 {
     var out: u8[>..] = [];
-    let ct, has_ct = content_type(ctx);
-    if !has_ct || !sagada_ascii_istarts_with(ct[..], "application/json") {
-        var is_plus_json = false;
-        if has_ct && ct.len >= 5 {
-            for i in 0..ct.len - 4 {
-                if ct[i] == '+' && sagada_ascii_istarts_with(ct[i..], "+json") {
-                    is_plus_json = true;
-                    break;
-                }
-            }
-        }
-        if !is_plus_json {
-            return out, STATUS_UNSUPPORTED_MEDIA_TYPE;
-        }
+    if !json_has_content_type(ctx) {
+        return out, STATUS_UNSUPPORTED_MEDIA_TYPE;
     }
     sagada_req_body(ctx.req.handle, out);
     if out.len == 0 {
@@ -245,13 +248,79 @@ fn extract_json_body(ctx: Context) -> u8[>..], i64 {
     return out, STATUS_OK;
 }
 
+// Typed JSON extractor (Axum `Json<T>` equivalent):
+//   - Missing or non-JSON Content-Type   -> STATUS_UNSUPPORTED_MEDIA_TYPE (415)
+//   - Empty or syntactically invalid JSON -> STATUS_BAD_REQUEST (400)
+//   - Schema/type/range/missing field     -> STATUS_UNPROCESSABLE_ENTITY (422)
+//     with dotted path error written into `err_out` (e.g. `user.address.zip: missing required field`)
+//   - Success                             -> STATUS_OK (200)
+fn extract_json<T>(ctx: Context, out: T&, err_out: u8[>..]&) -> i64 {
+    err_out.clear();
+    if !json_has_content_type(ctx) {
+        err_out.append("Expected request with `Content-Type: application/json`");
+        return STATUS_UNSUPPORTED_MEDIA_TYPE;
+    }
+    var body: u8[>..] = [];
+    sagada_req_body(ctx.req.handle, body);
+    if body.len == 0 {
+        err_out.append("Failed to parse the request body as JSON: empty body");
+        return STATUS_BAD_REQUEST;
+    }
+    var chk = json::reader(body[..]);
+    json::skip(chk);
+    if !json::finish(chk) {
+        err_out.append(json::message(chk)[..]);
+        return STATUS_BAD_REQUEST;
+    }
+    if !json_from_bytes(body[..], out, err_out) {
+        return STATUS_UNPROCESSABLE_ENTITY;
+    }
+    return STATUS_OK;
+}
+
+// Typed JSON extractor for top-level externally tagged enums.
+fn extract_json_enum<E>(ctx: Context, out: E&, err_out: u8[>..]&) -> i64 {
+    err_out.clear();
+    if !json_has_content_type(ctx) {
+        err_out.append("Expected request with `Content-Type: application/json`");
+        return STATUS_UNSUPPORTED_MEDIA_TYPE;
+    }
+    var body: u8[>..] = [];
+    sagada_req_body(ctx.req.handle, body);
+    if body.len == 0 {
+        err_out.append("Failed to parse the request body as JSON: empty body");
+        return STATUS_BAD_REQUEST;
+    }
+    var chk = json::reader(body[..]);
+    json::skip(chk);
+    if !json::finish(chk) {
+        err_out.append(json::message(chk)[..]);
+        return STATUS_BAD_REQUEST;
+    }
+    if !json_enum_from_bytes(body[..], out, err_out) {
+        return STATUS_UNPROCESSABLE_ENTITY;
+    }
+    return STATUS_OK;
+}
+
 // Convert a failed JSON extraction status code into a structured Axum-like rejection Response.
 fn json_rejection(code: i64) -> Response {
     if code == STATUS_UNSUPPORTED_MEDIA_TYPE {
         return error_json(STATUS_UNSUPPORTED_MEDIA_TYPE,
                           "Expected request with `Content-Type: application/json`");
     }
+    if code == STATUS_UNPROCESSABLE_ENTITY {
+        return error_json(STATUS_UNPROCESSABLE_ENTITY,
+                          "Failed to deserialize the JSON body into the target type");
+    }
     return error_json(STATUS_BAD_REQUEST, "Failed to parse the request body as JSON");
+}
+
+fn json_rejection(code: i64, detail: const u8[:]) -> Response {
+    if detail.len == 0 {
+        return json_rejection(code);
+    }
+    return error_json(code, detail);
 }
 
 fn form_param(ctx: Context, key: const u8[:]) -> u8[>..], bool {

@@ -1100,7 +1100,7 @@ static void sg_h3_process_stream(sg_h3_conn_t *h3, int64_t sid) {
                     sg_buf_init(&txt);
                     for (int64_t i = 0; i < kvs.len; i++) {
                         if (sg_eq(kvs.items[i].key.data, kvs.items[i].key.len, (const uint8_t *)":status", 7)) {
-                            sagada_parse_i64((sagada_bytes_t){ kvs.items[i].val.data, kvs.items[i].val.len }, &code);
+                            sg_parse_i64((sagada_bytes_t){ kvs.items[i].val.data, kvs.items[i].val.len }, &code);
                         }
                         sg_buf_append(&txt, kvs.items[i].key.data, kvs.items[i].key.len);
                         sg_buf_append(&txt, ": ", 2);
@@ -1243,7 +1243,7 @@ uint64_t sagada_h3_pop_ready_request(uint64_t h3_h, int64_t *stream_id_out) {
         for (int64_t k = 0; k < s->headers.len; k++) {
             sg_kv_t *kv = &s->headers.items[k];
             if (sg_eq(kv->key.data, kv->key.len, (const uint8_t *)":method", 7)) {
-                int64_t m = sagada_method_parse((sagada_bytes_t){ kv->val.data, kv->val.len });
+                int64_t m = sg_method_parse((sagada_bytes_t){ kv->val.data, kv->val.len });
                 if (m >= 0) method = m;
             } else if (sg_eq(kv->key.data, kv->key.len, (const uint8_t *)":path", 5) && kv->val.len > 0) {
                 path_p = kv->val.data; path_l = kv->val.len;

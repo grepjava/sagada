@@ -1,4 +1,4 @@
-// sagada/observability.goose — Production Observability:
+// sagada/observability.goose — Pure-Goose Production Observability:
 //   - Prometheus Text Exposition Format 0.0.4 `/metrics` handler combining
 //     `ServerMetrics` (HTTP/1.1, HTTP/2, HTTP/3, WS, SSE, WebTransport, RUFH,
 //     request latency histogram) and `baguio` runtime / worker telemetry
@@ -10,11 +10,13 @@
 namespace sagada;
 
 import std;
+import json;
 import baguio;
 import .http;
 import .state;
 import .response;
 import .router;
+import .cookies;
 
 // ============================================================================
 // Constants
@@ -25,31 +27,18 @@ const PROMETHEUS_CONTENT_TYPE: const u8[:] = "text/plain; version=0.0.4; charset
 const OBS_BAGUIO_RT_STATE_KEY: const u8[:] = "sagada.baguio_rt";
 
 // ============================================================================
-// Native FFI Declarations (src/sagada_obs.c, src/sagada_state.c, src/sagada_router.c)
+// Native FFI Declarations (src/sagada_obs.c, src/sagada_router.c)
 // ============================================================================
 
 extern fn sagada_unix_time_ms() -> i64;
-extern fn sagada_w3c_parse_traceparent(hdr: const u8[:],
-                                       trace_id_out: u8[>..]&,
-                                       parent_id_out: u8[>..]&,
-                                       flags_out: u8[>..]&) -> bool;
-extern fn sagada_w3c_generate_traceparent(out: u8[>..]&);
-extern fn sagada_w3c_format_traceparent(trace_id: const u8[:],
-                                        span_id: const u8[:],
-                                        flags: const u8[:],
-                                        out: u8[>..]&) -> bool;
-extern fn sagada_w3c_tracestate_upsert(existing: const u8[:],
-                                       vendor_key: const u8[:],
-                                       vendor_val: const u8[:],
-                                       out: u8[>..]&);
+extern fn sagada_stderr_writeln(line: const u8[:]);
 
 extern fn sagada_log_sink_create(max_entries: i64) -> u64;
 extern fn sagada_log_sink_destroy(sink_h: u64);
+extern fn sagada_log_sink_push(sink_h: u64, data: const u8[:]);
 extern fn sagada_log_sink_count(sink_h: u64) -> i64;
 extern fn sagada_log_sink_get(sink_h: u64, idx: i64, out: u8[>..]&) -> bool;
 extern fn sagada_log_sink_clear(sink_h: u64);
-
-extern fn sagada_metrics_render_prometheus(m_h: u64, out: u8[>..]&);
 
 extern fn sagada_router_add_trace_context_layer(router_h: u64, route_id: i64);
 extern fn sagada_router_add_trace_json_layer(router_h: u64, route_id: i64,
@@ -91,8 +80,147 @@ fn log_sink_clear(s: AccessLogSink) {
 }
 
 // ============================================================================
-// W3C Trace Context Level 1 API (`traceparent` & `tracestate`)
+// Pure-Goose W3C Trace Context Level 1 (`traceparent` & `tracestate`)
 // ============================================================================
+
+fn w3c_is_lower_hex(c: u8) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+fn w3c_check_hex_nonzero(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    var all_zero = true;
+    var i: i64 = 0;
+    while i < s.len {
+        let c = s[i];
+        if !w3c_is_lower_hex(c) { return false; }
+        if c != '0' { all_zero = false; }
+        i += 1;
+    }
+    return !all_zero;
+}
+
+fn w3c_hex_digit(n: u8) -> u8 {
+    return if n < 10 { '0' + n } else { 'a' + (n - 10) };
+}
+
+fn w3c_append_nonzero_hex(out: u8[>..]&, nbytes: i64) {
+    var raw: u8[>..] = [];
+    sagada_random_bytes(nbytes, raw);
+    if raw.len < nbytes {
+        while raw.len < nbytes { raw.push(1); }
+    }
+    var all_zero = true;
+    var i: i64 = 0;
+    while i < nbytes {
+        if raw[i] != 0 { all_zero = false; break; }
+        i += 1;
+    }
+    if all_zero && nbytes > 0 {
+        raw[nbytes - 1] = 1;
+    }
+    i = 0;
+    while i < nbytes {
+        let b = raw[i];
+        out.push(w3c_hex_digit((b >> 4) & 0x0F));
+        out.push(w3c_hex_digit(b & 0x0F));
+        i += 1;
+    }
+}
+
+fn sagada_w3c_parse_traceparent(hdr: const u8[:],
+                                trace_id_out: u8[>..]&,
+                                parent_id_out: u8[>..]&,
+                                flags_out: u8[>..]&) -> bool {
+    var s: i64 = 0;
+    var e = hdr.len;
+    while s < e && (hdr[s] == ' ' || hdr[s] == '\t') { s += 1; }
+    while e > s && (hdr[e - 1] == ' ' || hdr[e - 1] == '\t') { e -= 1; }
+    let p = hdr[s..e];
+    if p.len < 55 { return false; }
+
+    // Version: 2 lowercase hex digits, cannot be "ff"
+    if !w3c_is_lower_hex(p[0]) || !w3c_is_lower_hex(p[1]) { return false; }
+    if p[0] == 'f' && p[1] == 'f' { return false; }
+    let v00 = p[0] == '0' && p[1] == '0';
+    if v00 {
+        if p.len != 55 { return false; }
+    } else {
+        if p.len > 55 && p[55] != '-' { return false; }
+    }
+
+    if p[2] != '-' || p[35] != '-' || p[52] != '-' { return false; }
+    if !w3c_check_hex_nonzero(p[3..35]) { return false; }
+    if !w3c_check_hex_nonzero(p[36..52]) { return false; }
+    if !w3c_is_lower_hex(p[53]) || !w3c_is_lower_hex(p[54]) { return false; }
+
+    trace_id_out.append(p[3..35]);
+    parent_id_out.append(p[36..52]);
+    flags_out.append(p[53..55]);
+    return true;
+}
+
+fn sagada_w3c_generate_traceparent(out: u8[>..]&) {
+    out.append("00-");
+    w3c_append_nonzero_hex(out, 16);
+    out.push('-');
+    w3c_append_nonzero_hex(out, 8);
+    out.append("-01");
+}
+
+fn sagada_w3c_format_traceparent(trace_id: const u8[:],
+                                 span_id: const u8[:],
+                                 flags: const u8[:],
+                                 out: u8[>..]&) -> bool {
+    if trace_id.len != 32 || !w3c_check_hex_nonzero(trace_id) { return false; }
+    if span_id.len != 16 || !w3c_check_hex_nonzero(span_id) { return false; }
+    if flags.len != 2 || !w3c_is_lower_hex(flags[0]) || !w3c_is_lower_hex(flags[1]) { return false; }
+    out.append("00-");
+    out.append(trace_id);
+    out.push('-');
+    out.append(span_id);
+    out.push('-');
+    out.append(flags);
+    return true;
+}
+
+fn sagada_w3c_tracestate_upsert(existing: const u8[:],
+                                vendor_key: const u8[:],
+                                vendor_val: const u8[:],
+                                out: u8[>..]&) {
+    if vendor_key.len <= 0 || vendor_val.len <= 0 {
+        if existing.len > 0 { out.append(existing); }
+        return;
+    }
+    out.append(vendor_key);
+    out.push('=');
+    out.append(vendor_val);
+
+    if existing.len > 0 {
+        var entries: i64 = 1;
+        var i: i64 = 0;
+        while i < existing.len && entries < 32 {
+            while i < existing.len && (existing[i] == ',' || existing[i] == ' ' || existing[i] == '\t') {
+                i += 1;
+            }
+            let start = i;
+            while i < existing.len && existing[i] != ',' { i += 1; }
+            var end = i;
+            while end > start && (existing[end - 1] == ' ' || existing[end - 1] == '\t') { end -= 1; }
+            if end <= start { continue; }
+
+            var eq = start;
+            while eq < end && existing[eq] != '=' { eq += 1; }
+            if eq == end { continue; }
+            if existing[start..eq] == vendor_key {
+                continue;
+            }
+            out.push(',');
+            out.append(existing[start..end]);
+            entries += 1;
+        }
+    }
+}
 
 // Parse W3C `traceparent` header -> (trace_id, parent_id, flags, ok).
 fn w3c_parse_traceparent(hdr: const u8[:]) -> u8[>..], u8[>..], u8[>..], bool {
@@ -119,6 +247,156 @@ fn w3c_tracestate_upsert(existing: const u8[:], vendor_key: const u8[:], vendor_
     var out: u8[>..] = [];
     sagada_w3c_tracestate_upsert(existing, vendor_key, vendor_val, out);
     return out;
+}
+
+// Middleware hooks for W3C Trace Context propagation & RFC 8259 JSON access logs.
+fn w3c_apply_before(req_h: u64) {
+    if req_h == 0 { return; }
+    var already: u8[>..] = [];
+    if sagada_req_ext_get(req_h, "sagada.traceparent", already) && already.len == 55 {
+        return;
+    }
+
+    var tid: u8[>..] = [];
+    var pid: u8[>..] = [];
+    var flg: u8[>..] = [];
+    var has_parent = false;
+
+    var hdr: u8[>..] = [];
+    if sagada_req_header_get(req_h, "traceparent", hdr) &&
+       sagada_w3c_parse_traceparent(hdr[..], tid, pid, flg) {
+        has_parent = true;
+    } else {
+        tid.resize(0);
+        pid.resize(0);
+        flg.resize(0);
+        w3c_append_nonzero_hex(tid, 16);
+        flg.append("01");
+    }
+
+    var sid: u8[>..] = [];
+    w3c_append_nonzero_hex(sid, 8);
+
+    var tp: u8[>..] = [];
+    tp.append("00-");
+    tp.append(tid[..]);
+    tp.push('-');
+    tp.append(sid[..]);
+    tp.push('-');
+    tp.append(flg[..]);
+
+    if tp.len == 55 {
+        sagada_req_ext_set(req_h, "sagada.traceparent", tp[..]);
+    }
+    sagada_req_ext_set(req_h, "sagada.trace_id", tid[..]);
+    sagada_req_ext_set(req_h, "sagada.span_id", sid[..]);
+    sagada_req_ext_set(req_h, "sagada.trace_flags", flg[..]);
+    if has_parent {
+        sagada_req_ext_set(req_h, "sagada.parent_span_id", pid[..]);
+    }
+
+    var ts: u8[>..] = [];
+    if sagada_req_header_get(req_h, "tracestate", ts) && ts.len > 0 {
+        var s: i64 = 0;
+        var e = ts.len;
+        while s < e && (ts[s] == ' ' || ts[s] == '\t') { s += 1; }
+        while e > s && (ts[e - 1] == ' ' || ts[e - 1] == '\t') { e -= 1; }
+        if e > s {
+            sagada_req_ext_set(req_h, "sagada.tracestate", ts[s..e]);
+        }
+    }
+}
+
+fn w3c_apply_after(req_h: u64, resp_h: u64) {
+    if req_h == 0 || resp_h == 0 { return; }
+    if !sagada_resp_has_header(resp_h, "traceparent") {
+        var val: u8[>..] = [];
+        if sagada_req_ext_get(req_h, "sagada.traceparent", val) && val.len > 0 {
+            sagada_resp_set_header(resp_h, "traceparent", val[..]);
+        }
+    }
+    if !sagada_resp_has_header(resp_h, "tracestate") {
+        var val: u8[>..] = [];
+        if sagada_req_ext_get(req_h, "sagada.tracestate", val) && val.len > 0 {
+            sagada_resp_set_header(resp_h, "tracestate", val[..]);
+        }
+    }
+}
+
+fn obs_json_kv_str(out: u8[>..]&, key: const u8[:], val: const u8[:], first: bool) {
+    if !first { out.push(','); }
+    out.push('"');
+    out.append(key);
+    out.append("\":");
+    json::format_string(out, val);
+}
+
+fn obs_json_kv_i64(out: u8[>..]&, key: const u8[:], val: i64, first: bool) {
+    if !first { out.push(','); }
+    out.push('"');
+    out.append(key);
+    out.append("\":");
+    json::format_int(out, val);
+}
+
+fn trace_emit_json(req_h: u64, resp_h: u64, elapsed_us: i64, sink_h: u64, emit_stderr: bool) {
+    if req_h == 0 || resp_h == 0 { return; }
+
+    let ts_ms = sagada_unix_time_ms();
+    let status = sagada_resp_status(resp_h);
+    let level: const u8[:] = if status >= 500 { "error" } else if status >= 400 { "warn" } else { "info" };
+
+    let proto_ver = sagada_req_proto(req_h);
+    let proto: const u8[:] = if proto_ver == 3 { "HTTP/3" } else if proto_ver == 2 { "HTTP/2" } else { "HTTP/1.1" };
+
+    let method = method_name(sagada_req_method(req_h));
+    var req_path: u8[>..] = [];
+    sagada_req_path(req_h, req_path);
+    var mpath: u8[>..] = [];
+    sagada_req_matched_path(req_h, mpath);
+
+    let req_bytes = sagada_req_body_len(req_h);
+    let resp_bytes = sagada_resp_body_len(resp_h);
+
+    var req_id: u8[>..] = [];
+    var tid: u8[>..] = [];
+    var sid: u8[>..] = [];
+    var psid: u8[>..] = [];
+    var tp: u8[>..] = [];
+    var ts: u8[>..] = [];
+    let _ = sagada_req_ext_get(req_h, "sagada.request_id", req_id);
+    let _ = sagada_req_ext_get(req_h, "sagada.trace_id", tid);
+    let _ = sagada_req_ext_get(req_h, "sagada.span_id", sid);
+    let _ = sagada_req_ext_get(req_h, "sagada.parent_span_id", psid);
+    let _ = sagada_req_ext_get(req_h, "sagada.traceparent", tp);
+    let _ = sagada_req_ext_get(req_h, "sagada.tracestate", ts);
+
+    var b: u8[>..] = [];
+    b.push('{');
+    obs_json_kv_i64(b, "ts_unix_ms", ts_ms, true);
+    obs_json_kv_str(b, "level", level, false);
+    obs_json_kv_str(b, "proto", proto, false);
+    obs_json_kv_str(b, "method", method[..], false);
+    obs_json_kv_str(b, "path", req_path[..], false);
+    obs_json_kv_str(b, "matched_path", mpath[..], false);
+    obs_json_kv_i64(b, "status", status, false);
+    obs_json_kv_i64(b, "latency_us", if elapsed_us >= 0 { elapsed_us } else { 0 }, false);
+    obs_json_kv_i64(b, "req_bytes", req_bytes, false);
+    obs_json_kv_i64(b, "resp_bytes", resp_bytes, false);
+    if req_id.len > 0 { obs_json_kv_str(b, "request_id", req_id[..], false); }
+    if tid.len > 0    { obs_json_kv_str(b, "trace_id", tid[..], false); }
+    if sid.len > 0    { obs_json_kv_str(b, "span_id", sid[..], false); }
+    if psid.len > 0   { obs_json_kv_str(b, "parent_span_id", psid[..], false); }
+    if tp.len > 0     { obs_json_kv_str(b, "traceparent", tp[..], false); }
+    if ts.len > 0     { obs_json_kv_str(b, "tracestate", ts[..], false); }
+    b.push('}');
+
+    if sink_h != 0 {
+        sagada_log_sink_push(sink_h, b[..]);
+    }
+    if emit_stderr {
+        sagada_stderr_writeln(b[..]);
+    }
 }
 
 // Request-scoped W3C Trace Context extractors (populated by `layer_trace_context` or `layer_trace_json`).
@@ -180,34 +458,48 @@ fn route_layer_trace_json_with_sink(r: Router, route_id: i64, sink: AccessLogSin
 }
 
 // ============================================================================
-// Prometheus Text Exposition 0.0.4 Export (sagada + baguio runtime telemetry)
+// Pure-Goose Prometheus Text Exposition 0.0.4 Export (sagada + baguio)
 // ============================================================================
 
 fn obs_append_i64(out: u8[>..]&, v: i64) {
     router_append_i64(out, v);
 }
 
+fn obs_append_sec_from_us(out: u8[>..]&, us_in: i64) {
+    var us = us_in;
+    if us < 0 { us = 0; }
+    let secs = us / 1000000;
+    let rem  = us % 1000000;
+    obs_append_i64(out, secs);
+    out.push('.');
+    if rem < 100000 { out.push('0'); }
+    if rem < 10000  { out.push('0'); }
+    if rem < 1000   { out.push('0'); }
+    if rem < 100    { out.push('0'); }
+    if rem < 10     { out.push('0'); }
+    obs_append_i64(out, rem);
+}
+
 fn obs_append_sec_from_ns(out: u8[>..]&, ns_in: i64) {
     var ns = ns_in;
     if ns < 0 { ns = 0; }
-    let secs = ns / 1000000000;
-    let us   = (ns % 1000000000) / 1000;
-    obs_append_i64(out, secs);
-    out.append(".");
-    // Zero-pad 6 microsecond digits
-    if us < 100000 { out.append("0"); }
-    if us < 10000  { out.append("0"); }
-    if us < 1000   { out.append("0"); }
-    if us < 100    { out.append("0"); }
-    if us < 10     { out.append("0"); }
-    obs_append_i64(out, us);
+    obs_append_sec_from_us(out, ns / 1000);
 }
 
 fn obs_prom_i64(out: u8[>..]&, name: const u8[:], val: i64) {
     out.append(name);
-    out.append(" ");
+    out.push(' ');
     obs_append_i64(out, val);
-    out.append("\n");
+    out.push('\n');
+}
+
+fn obs_prom_labeled_i64(out: u8[>..]&, name: const u8[:], labels: const u8[:], val: i64) {
+    out.append(name);
+    out.push('{');
+    out.append(labels);
+    out.append("} ");
+    obs_append_i64(out, val);
+    out.push('\n');
 }
 
 fn obs_prom_worker_i64(out: u8[>..]&, name: const u8[:], wid: i64, val: i64) {
@@ -216,7 +508,7 @@ fn obs_prom_worker_i64(out: u8[>..]&, name: const u8[:], wid: i64, val: i64) {
     obs_append_i64(out, wid);
     out.append("\"} ");
     obs_append_i64(out, val);
-    out.append("\n");
+    out.push('\n');
 }
 
 fn obs_prom_worker_sec(out: u8[>..]&, name: const u8[:], wid: i64, ns: i64) {
@@ -225,7 +517,22 @@ fn obs_prom_worker_sec(out: u8[>..]&, name: const u8[:], wid: i64, ns: i64) {
     obs_append_i64(out, wid);
     out.append("\"} ");
     obs_append_sec_from_ns(out, ns);
-    out.append("\n");
+    out.push('\n');
+}
+
+fn obs_sagada_le_label(idx: i64) -> const u8[:] {
+    if idx == 0  { return "0.0001"; }
+    if idx == 1  { return "0.0005"; }
+    if idx == 2  { return "0.001"; }
+    if idx == 3  { return "0.0025"; }
+    if idx == 4  { return "0.005"; }
+    if idx == 5  { return "0.01"; }
+    if idx == 6  { return "0.025"; }
+    if idx == 7  { return "0.05"; }
+    if idx == 8  { return "0.1"; }
+    if idx == 9  { return "0.25"; }
+    if idx == 10 { return "1"; }
+    return "+Inf";
 }
 
 fn obs_baguio_le_label(idx: i64) -> const u8[:] {
@@ -241,6 +548,108 @@ fn obs_baguio_le_label(idx: i64) -> const u8[:] {
     if idx == 9  { return "0.01"; }
     if idx == 10 { return "0.05"; }
     return "+Inf";
+}
+
+fn sagada_metrics_render_prometheus(m_h: u64, out: u8[>..]&) {
+    let tot_req  = sagada_metrics_total_requests(m_h);
+    let act_conn = sagada_metrics_active_conns(m_h);
+    let tot_conn = sagada_metrics_total_conns(m_h);
+    let s2xx     = sagada_metrics_status_2xx(m_h);
+    let s3xx     = sagada_metrics_status_3xx(m_h);
+    let s4xx     = sagada_metrics_status_4xx(m_h);
+    let s5xx     = sagada_metrics_status_5xx(m_h);
+    let bin      = sagada_metrics_bytes_in(m_h);
+    let bout     = sagada_metrics_bytes_out(m_h);
+    let ws       = sagada_metrics_ws_upgrades(m_h);
+    let sse      = sagada_metrics_sse_streams(m_h);
+    let tmo      = sagada_metrics_timeouts(m_h);
+    let rl       = sagada_metrics_rate_limited(m_h);
+    let bl       = sagada_metrics_body_limit(m_h);
+    let h1       = sagada_metrics_http1_requests(m_h);
+    let h2       = sagada_metrics_http2_requests(m_h);
+    let h3       = sagada_metrics_http3_requests(m_h);
+    let wts      = sagada_metrics_wt_sessions(m_h);
+    let wtd_in   = sagada_metrics_wt_datagrams_in(m_h);
+    let wtd_out  = sagada_metrics_wt_datagrams_out(m_h);
+    let r_cr     = sagada_metrics_rufh_created(m_h);
+    let r_co     = sagada_metrics_rufh_completed(m_h);
+    let r_re     = sagada_metrics_rufh_resumed(m_h);
+    let l_cnt    = sagada_metrics_latency_count(m_h);
+    let l_sum_us = sagada_metrics_latency_sum_us(m_h);
+
+    out.append("# HELP sagada_http_requests_total Total HTTP requests processed.\n");
+    out.append("# TYPE sagada_http_requests_total counter\n");
+    obs_prom_i64(out, "sagada_http_requests_total", tot_req);
+
+    out.append("# HELP sagada_http_requests_by_protocol_total HTTP requests partitioned by protocol version.\n");
+    out.append("# TYPE sagada_http_requests_by_protocol_total counter\n");
+    obs_prom_labeled_i64(out, "sagada_http_requests_by_protocol_total", "protocol=\"http/1.1\"", h1);
+    obs_prom_labeled_i64(out, "sagada_http_requests_by_protocol_total", "protocol=\"http/2\"", h2);
+    obs_prom_labeled_i64(out, "sagada_http_requests_by_protocol_total", "protocol=\"http/3\"", h3);
+
+    out.append("# HELP sagada_http_responses_total HTTP responses by status class.\n");
+    out.append("# TYPE sagada_http_responses_total counter\n");
+    obs_prom_labeled_i64(out, "sagada_http_responses_total", "class=\"2xx\"", s2xx);
+    obs_prom_labeled_i64(out, "sagada_http_responses_total", "class=\"3xx\"", s3xx);
+    obs_prom_labeled_i64(out, "sagada_http_responses_total", "class=\"4xx\"", s4xx);
+    obs_prom_labeled_i64(out, "sagada_http_responses_total", "class=\"5xx\"", s5xx);
+
+    out.append("# HELP sagada_connections_active Current active connections.\n");
+    out.append("# TYPE sagada_connections_active gauge\n");
+    obs_prom_i64(out, "sagada_connections_active", act_conn);
+
+    out.append("# HELP sagada_connections_total Total accepted connections.\n");
+    out.append("# TYPE sagada_connections_total counter\n");
+    obs_prom_i64(out, "sagada_connections_total", tot_conn);
+
+    out.append("# HELP sagada_bytes_total Total HTTP payload bytes transferred.\n");
+    out.append("# TYPE sagada_bytes_total counter\n");
+    obs_prom_labeled_i64(out, "sagada_bytes_total", "direction=\"in\"", bin);
+    obs_prom_labeled_i64(out, "sagada_bytes_total", "direction=\"out\"", bout);
+
+    out.append("# HELP sagada_websocket_upgrades_total Total WebSocket upgrades.\n");
+    out.append("# TYPE sagada_websocket_upgrades_total counter\n");
+    obs_prom_i64(out, "sagada_websocket_upgrades_total", ws);
+
+    out.append("# HELP sagada_sse_streams_total Total SSE streams started.\n");
+    out.append("# TYPE sagada_sse_streams_total counter\n");
+    obs_prom_i64(out, "sagada_sse_streams_total", sse);
+
+    out.append("# HELP sagada_webtransport_sessions_total Total accepted WebTransport sessions.\n");
+    out.append("# TYPE sagada_webtransport_sessions_total counter\n");
+    obs_prom_i64(out, "sagada_webtransport_sessions_total", wts);
+
+    out.append("# HELP sagada_webtransport_datagrams_total Total WebTransport RFC 9297 datagrams.\n");
+    out.append("# TYPE sagada_webtransport_datagrams_total counter\n");
+    obs_prom_labeled_i64(out, "sagada_webtransport_datagrams_total", "direction=\"in\"", wtd_in);
+    obs_prom_labeled_i64(out, "sagada_webtransport_datagrams_total", "direction=\"out\"", wtd_out);
+
+    out.append("# HELP sagada_rufh_uploads_total Total RUFH resumable upload lifecycle events.\n");
+    out.append("# TYPE sagada_rufh_uploads_total counter\n");
+    obs_prom_labeled_i64(out, "sagada_rufh_uploads_total", "event=\"created\"", r_cr);
+    obs_prom_labeled_i64(out, "sagada_rufh_uploads_total", "event=\"completed\"", r_co);
+    obs_prom_labeled_i64(out, "sagada_rufh_uploads_total", "event=\"resumed\"", r_re);
+
+    out.append("# HELP sagada_rejections_total Total middleware/limit rejections.\n");
+    out.append("# TYPE sagada_rejections_total counter\n");
+    obs_prom_labeled_i64(out, "sagada_rejections_total", "reason=\"timeout\"", tmo);
+    obs_prom_labeled_i64(out, "sagada_rejections_total", "reason=\"rate_limit\"", rl);
+    obs_prom_labeled_i64(out, "sagada_rejections_total", "reason=\"body_limit\"", bl);
+
+    out.append("# HELP sagada_http_request_duration_seconds HTTP request duration histogram.\n");
+    out.append("# TYPE sagada_http_request_duration_seconds histogram\n");
+    for bi in 11 {
+        out.append("sagada_http_request_duration_seconds_bucket{le=\"");
+        out.append(obs_sagada_le_label(bi));
+        out.append("\"} ");
+        obs_append_i64(out, sagada_metrics_latency_bucket(m_h, bi));
+        out.push('\n');
+    }
+    obs_prom_labeled_i64(out, "sagada_http_request_duration_seconds_bucket", "le=\"+Inf\"", l_cnt);
+    out.append("sagada_http_request_duration_seconds_sum ");
+    obs_append_sec_from_us(out, l_sum_us);
+    out.push('\n');
+    obs_prom_i64(out, "sagada_http_request_duration_seconds_count", l_cnt);
 }
 
 // Render all `sagada_*` HTTP/WS/SSE/WebTransport/RUFH/latency metrics in Prometheus 0.0.4 format.
@@ -320,7 +729,7 @@ fn baguio_render_prometheus(rt: baguio::Runtime) -> u8[>..] {
     out.append("# TYPE baguio_total_busy_seconds_total counter\n");
     out.append("baguio_total_busy_seconds_total ");
     obs_append_sec_from_ns(out, m.total_busy_duration_ns);
-    out.append("\n");
+    out.push('\n');
 
     out.append("# HELP baguio_process_resident_memory_bytes Process resident set size in bytes.\n");
     out.append("# TYPE baguio_process_resident_memory_bytes gauge\n");
@@ -347,9 +756,6 @@ fn baguio_render_prometheus(rt: baguio::Runtime) -> u8[>..] {
         }
     }
 
-    // Export baguio::PollHistogram as a Prometheus cumulative histogram!
-    // Note: baguio::PollHistogram buckets b0..b11 are per-bucket counts, so we
-    // accumulate them monotonically into Prometheus `le` cumulative buckets.
     out.append("# HELP baguio_worker_poll_duration_seconds Worker task poll duration histogram.\n");
     out.append("# TYPE baguio_worker_poll_duration_seconds histogram\n");
     var cum: i64 = 0;
@@ -359,29 +765,29 @@ fn baguio_render_prometheus(rt: baguio::Runtime) -> u8[>..] {
         out.append(obs_baguio_le_label(bi));
         out.append("\"} ");
         obs_append_i64(out, cum);
-        out.append("\n");
+        out.push('\n');
     }
     cum += baguio::hist_bucket_count(h, 11);
     let inf_val = if h.total_samples > cum { h.total_samples } else { cum };
     out.append("baguio_worker_poll_duration_seconds_bucket{le=\"+Inf\"} ");
     obs_append_i64(out, inf_val);
-    out.append("\n");
+    out.push('\n');
     out.append("baguio_worker_poll_duration_seconds_sum ");
     obs_append_sec_from_ns(out, h.total_ns);
-    out.append("\n");
+    out.push('\n');
     obs_prom_i64(out, "baguio_worker_poll_duration_seconds_count", h.total_samples);
 
     out.append("# HELP baguio_worker_poll_duration_quantile_seconds Worker poll duration quantiles.\n");
     out.append("# TYPE baguio_worker_poll_duration_quantile_seconds gauge\n");
     out.append("baguio_worker_poll_duration_quantile_seconds{quantile=\"0.5\"} ");
     obs_append_sec_from_ns(out, h.p50_ns);
-    out.append("\n");
+    out.push('\n');
     out.append("baguio_worker_poll_duration_quantile_seconds{quantile=\"0.95\"} ");
     obs_append_sec_from_ns(out, h.p95_ns);
-    out.append("\n");
+    out.push('\n');
     out.append("baguio_worker_poll_duration_quantile_seconds{quantile=\"0.99\"} ");
     obs_append_sec_from_ns(out, h.p99_ns);
-    out.append("\n");
+    out.push('\n');
 
     return out;
 }

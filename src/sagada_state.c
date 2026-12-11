@@ -24,19 +24,11 @@ int64_t sagada_monotonic_ns(void) {
 
 static _Atomic uint64_t g_req_id_seq = 0;
 
-void sg_next_request_id_buf(sg_buf_t *out) {
+void sagada_next_request_id(gs_rref out) {
     uint64_t seq = atomic_fetch_add_explicit(&g_req_id_seq, 1, memory_order_relaxed) + 1;
     char buf[48];
     int n = snprintf(buf, sizeof(buf), "req-%016llx", (unsigned long long)seq);
-    if (n > 0) sg_buf_set(out, buf, (int64_t)n);
-}
-
-void sagada_next_request_id(gs_rref out) {
-    sg_buf_t b;
-    sg_buf_init(&b);
-    sg_next_request_id_buf(&b);
-    sg_rref_append(out, b.data, b.len);
-    sg_buf_free(&b);
+    if (n > 0) sg_rref_append(out, buf, (int64_t)n);
 }
 
 /* ==========================================================================
@@ -351,11 +343,6 @@ static const int64_t sg_lat_bounds_us[SG_LAT_BUCKETS] = {
     100, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 1000000
 };
 
-static const char *sg_lat_labels_sec[SG_LAT_BUCKETS] = {
-    "0.0001", "0.0005", "0.001", "0.0025", "0.005",
-    "0.01", "0.025", "0.05", "0.1", "0.25", "1"
-};
-
 typedef struct {
     _Atomic int64_t total_requests;
     _Atomic int64_t active_conns;
@@ -561,125 +548,103 @@ int64_t sagada_metrics_latency_bucket(uint64_t m_h, int64_t idx) {
     return atomic_load_explicit(&((sg_metrics_t *)(uintptr_t)m_h)->latency_buckets[idx], memory_order_relaxed);
 }
 
-static void sg_prom_append_line(sg_buf_t *b, const char *metric, const char *labels, int64_t val) {
-    char tmp[128];
-    sg_buf_append_cstr(b, metric);
-    if (labels && labels[0]) {
-        sg_buf_append_u8(b, '{');
-        sg_buf_append_cstr(b, labels);
-        sg_buf_append_u8(b, '}');
+/* ==========================================================================
+ * Generic Cross-Yield Byte-Buffer & Scalar Bag (for Goose state machines)
+ * ========================================================================== */
+
+typedef struct {
+    sg_buf_t *bufs;
+    int64_t   num_bufs;
+    int64_t  *ints;
+    int64_t   num_ints;
+} sg_bufbag_t;
+
+uint64_t sagada_bufbag_create(int64_t num_bufs, int64_t num_ints) {
+    if (num_bufs < 0 || num_bufs > 64 || num_ints < 0 || num_ints > 64) return 0;
+    sg_bufbag_t *bag = (sg_bufbag_t *)calloc(1, sizeof(sg_bufbag_t));
+    if (!bag) return 0;
+    if (num_bufs > 0) {
+        bag->bufs = (sg_buf_t *)calloc((size_t)num_bufs, sizeof(sg_buf_t));
+        if (!bag->bufs) { free(bag); return 0; }
+        bag->num_bufs = num_bufs;
     }
-    int n = snprintf(tmp, sizeof(tmp), " %lld\n", (long long)val);
-    if (n > 0) sg_buf_append(b, tmp, (int64_t)n);
+    if (num_ints > 0) {
+        bag->ints = (int64_t *)calloc((size_t)num_ints, sizeof(int64_t));
+        if (!bag->ints) { free(bag->bufs); free(bag); return 0; }
+        bag->num_ints = num_ints;
+    }
+    return (uint64_t)(uintptr_t)bag;
 }
 
-void sagada_metrics_render_prometheus(uint64_t m_h, gs_rref out) {
-    sg_buf_t b;
-    sg_buf_init(&b);
+void sagada_bufbag_destroy(uint64_t bag_h) {
+    if (!bag_h) return;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    for (int64_t i = 0; i < bag->num_bufs; i++) sg_buf_free(&bag->bufs[i]);
+    free(bag->bufs);
+    free(bag->ints);
+    free(bag);
+}
 
-    int64_t tot_req  = sagada_metrics_total_requests(m_h);
-    int64_t act_conn = sagada_metrics_active_conns(m_h);
-    int64_t tot_conn = sagada_metrics_total_conns(m_h);
-    int64_t s2xx     = sagada_metrics_status_2xx(m_h);
-    int64_t s3xx     = sagada_metrics_status_3xx(m_h);
-    int64_t s4xx     = sagada_metrics_status_4xx(m_h);
-    int64_t s5xx     = sagada_metrics_status_5xx(m_h);
-    int64_t bin      = sagada_metrics_bytes_in(m_h);
-    int64_t bout     = sagada_metrics_bytes_out(m_h);
-    int64_t ws       = sagada_metrics_ws_upgrades(m_h);
-    int64_t sse      = sagada_metrics_sse_streams(m_h);
-    int64_t tmo      = sagada_metrics_timeouts(m_h);
-    int64_t rl       = sagada_metrics_rate_limited(m_h);
-    int64_t bl       = sagada_metrics_body_limit(m_h);
-    int64_t h1       = sagada_metrics_http1_requests(m_h);
-    int64_t h2       = sagada_metrics_http2_requests(m_h);
-    int64_t h3       = sagada_metrics_http3_requests(m_h);
-    int64_t wts      = sagada_metrics_wt_sessions(m_h);
-    int64_t wtd_in   = sagada_metrics_wt_datagrams_in(m_h);
-    int64_t wtd_out  = sagada_metrics_wt_datagrams_out(m_h);
-    int64_t r_cr     = sagada_metrics_rufh_created(m_h);
-    int64_t r_co     = sagada_metrics_rufh_completed(m_h);
-    int64_t r_re     = sagada_metrics_rufh_resumed(m_h);
-    int64_t l_cnt    = sagada_metrics_latency_count(m_h);
-    int64_t l_sum_us = sagada_metrics_latency_sum_us(m_h);
+void sagada_bufbag_clear(uint64_t bag_h, int64_t idx) {
+    if (!bag_h) return;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_bufs) return;
+    sg_buf_clear(&bag->bufs[idx]);
+}
 
-    sg_buf_append_cstr(&b, "# HELP sagada_http_requests_total Total HTTP requests processed.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_http_requests_total counter\n");
-    sg_prom_append_line(&b, "sagada_http_requests_total", NULL, tot_req);
+int64_t sagada_bufbag_len(uint64_t bag_h, int64_t idx) {
+    if (!bag_h) return 0;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_bufs) return 0;
+    return bag->bufs[idx].len;
+}
 
-    sg_buf_append_cstr(&b, "# HELP sagada_http_requests_by_protocol_total HTTP requests partitioned by protocol version.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_http_requests_by_protocol_total counter\n");
-    sg_prom_append_line(&b, "sagada_http_requests_by_protocol_total", "protocol=\"http/1.1\"", h1);
-    sg_prom_append_line(&b, "sagada_http_requests_by_protocol_total", "protocol=\"http/2\"", h2);
-    sg_prom_append_line(&b, "sagada_http_requests_by_protocol_total", "protocol=\"http/3\"", h3);
+void sagada_bufbag_append(uint64_t bag_h, int64_t idx, sagada_bytes_t data) {
+    if (!bag_h || !data.data || data.len <= 0) return;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_bufs) return;
+    sg_buf_append(&bag->bufs[idx], data.data, data.len);
+}
 
-    sg_buf_append_cstr(&b, "# HELP sagada_http_responses_total HTTP responses by status class.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_http_responses_total counter\n");
-    sg_prom_append_line(&b, "sagada_http_responses_total", "class=\"2xx\"", s2xx);
-    sg_prom_append_line(&b, "sagada_http_responses_total", "class=\"3xx\"", s3xx);
-    sg_prom_append_line(&b, "sagada_http_responses_total", "class=\"4xx\"", s4xx);
-    sg_prom_append_line(&b, "sagada_http_responses_total", "class=\"5xx\"", s5xx);
+void sagada_bufbag_set(uint64_t bag_h, int64_t idx, sagada_bytes_t data) {
+    if (!bag_h) return;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_bufs) return;
+    sg_buf_set(&bag->bufs[idx], data.data, data.len);
+}
 
-    sg_buf_append_cstr(&b, "# HELP sagada_connections_active Current active connections.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_connections_active gauge\n");
-    sg_prom_append_line(&b, "sagada_connections_active", NULL, act_conn);
-
-    sg_buf_append_cstr(&b, "# HELP sagada_connections_total Total accepted connections.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_connections_total counter\n");
-    sg_prom_append_line(&b, "sagada_connections_total", NULL, tot_conn);
-
-    sg_buf_append_cstr(&b, "# HELP sagada_bytes_total Total HTTP payload bytes transferred.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_bytes_total counter\n");
-    sg_prom_append_line(&b, "sagada_bytes_total", "direction=\"in\"", bin);
-    sg_prom_append_line(&b, "sagada_bytes_total", "direction=\"out\"", bout);
-
-    sg_buf_append_cstr(&b, "# HELP sagada_websocket_upgrades_total Total WebSocket upgrades.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_websocket_upgrades_total counter\n");
-    sg_prom_append_line(&b, "sagada_websocket_upgrades_total", NULL, ws);
-
-    sg_buf_append_cstr(&b, "# HELP sagada_sse_streams_total Total SSE streams started.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_sse_streams_total counter\n");
-    sg_prom_append_line(&b, "sagada_sse_streams_total", NULL, sse);
-
-    sg_buf_append_cstr(&b, "# HELP sagada_webtransport_sessions_total Total accepted WebTransport sessions.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_webtransport_sessions_total counter\n");
-    sg_prom_append_line(&b, "sagada_webtransport_sessions_total", NULL, wts);
-
-    sg_buf_append_cstr(&b, "# HELP sagada_webtransport_datagrams_total Total WebTransport RFC 9297 datagrams.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_webtransport_datagrams_total counter\n");
-    sg_prom_append_line(&b, "sagada_webtransport_datagrams_total", "direction=\"in\"", wtd_in);
-    sg_prom_append_line(&b, "sagada_webtransport_datagrams_total", "direction=\"out\"", wtd_out);
-
-    sg_buf_append_cstr(&b, "# HELP sagada_rufh_uploads_total Total RUFH resumable upload lifecycle events.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_rufh_uploads_total counter\n");
-    sg_prom_append_line(&b, "sagada_rufh_uploads_total", "event=\"created\"", r_cr);
-    sg_prom_append_line(&b, "sagada_rufh_uploads_total", "event=\"completed\"", r_co);
-    sg_prom_append_line(&b, "sagada_rufh_uploads_total", "event=\"resumed\"", r_re);
-
-    sg_buf_append_cstr(&b, "# HELP sagada_rejections_total Total middleware/limit rejections.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_rejections_total counter\n");
-    sg_prom_append_line(&b, "sagada_rejections_total", "reason=\"timeout\"", tmo);
-    sg_prom_append_line(&b, "sagada_rejections_total", "reason=\"rate_limit\"", rl);
-    sg_prom_append_line(&b, "sagada_rejections_total", "reason=\"body_limit\"", bl);
-
-    sg_buf_append_cstr(&b, "# HELP sagada_http_request_duration_seconds HTTP request duration histogram.\n");
-    sg_buf_append_cstr(&b, "# TYPE sagada_http_request_duration_seconds histogram\n");
-    for (int i = 0; i < SG_LAT_BUCKETS; i++) {
-        char lbl[48];
-        snprintf(lbl, sizeof(lbl), "le=\"%s\"", sg_lat_labels_sec[i]);
-        sg_prom_append_line(&b, "sagada_http_request_duration_seconds_bucket",
-                            lbl, sagada_metrics_latency_bucket(m_h, i));
+void sagada_bufbag_consume(uint64_t bag_h, int64_t idx, int64_t n) {
+    if (!bag_h || n <= 0) return;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_bufs) return;
+    sg_buf_t *b = &bag->bufs[idx];
+    if (n >= b->len) {
+        sg_buf_clear(b);
+    } else {
+        int64_t rem = b->len - n;
+        memmove(b->data, b->data + n, (size_t)rem);
+        b->len = rem;
+        b->data[rem] = 0;
     }
-    sg_prom_append_line(&b, "sagada_http_request_duration_seconds_bucket", "le=\"+Inf\"", l_cnt);
-    {
-        char sum_line[96];
-        double sum_s = (double)l_sum_us / 1000000.0;
-        int n = snprintf(sum_line, sizeof(sum_line),
-                         "sagada_http_request_duration_seconds_sum %.6f\n", sum_s);
-        if (n > 0) sg_buf_append(&b, sum_line, (int64_t)n);
-    }
-    sg_prom_append_line(&b, "sagada_http_request_duration_seconds_count", NULL, l_cnt);
+}
 
-    sg_rref_append(out, b.data, b.len);
-    sg_buf_free(&b);
+void sagada_bufbag_read(uint64_t bag_h, int64_t idx, gs_rref out) {
+    if (!bag_h) return;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_bufs) return;
+    sg_rref_append(out, bag->bufs[idx].data, bag->bufs[idx].len);
+}
+
+int64_t sagada_bufbag_get_i64(uint64_t bag_h, int64_t idx) {
+    if (!bag_h) return 0;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_ints) return 0;
+    return bag->ints[idx];
+}
+
+void sagada_bufbag_set_i64(uint64_t bag_h, int64_t idx, int64_t val) {
+    if (!bag_h) return;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_ints) return;
+    bag->ints[idx] = val;
 }

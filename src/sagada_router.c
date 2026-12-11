@@ -697,6 +697,35 @@ uint64_t sagada_router_layer_param_u64(uint64_t router_h, int64_t route_id, int6
     return v;
 }
 
+bool sagada_router_layer_param_bool(uint64_t router_h, int64_t route_id, int64_t idx) {
+    if (!router_h) return false;
+    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
+    sg_rwlock_rdlock(&rt->lock);
+    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
+    bool v = l ? l->bool_param : false;
+    sg_rwlock_rdunlock(&rt->lock);
+    return v;
+}
+
+void sagada_router_layer_param_str(uint64_t router_h, int64_t route_id, int64_t idx,
+                                   int64_t slot, gs_rref out) {
+    if (!router_h) return;
+    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
+    sg_rwlock_rdlock(&rt->lock);
+    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
+    const sg_buf_t *s = NULL;
+    if (l) {
+        if (slot == 1)      s = &l->s1;
+        else if (slot == 2) s = &l->s2;
+        else if (slot == 3) s = &l->s3;
+        else if (slot == 4) s = &l->s4;
+    }
+    if (s && s->len > 0) {
+        sg_rref_append(out, s->data, s->len);
+    }
+    sg_rwlock_rdunlock(&rt->lock);
+}
+
 /* ==========================================================================
  * Radix-Tree Matching (with Backtracking & Priority: Static > Param > Wild)
  * ========================================================================== */
@@ -873,351 +902,3 @@ int64_t sagada_router_match(uint64_t router_h, uint64_t req_h,
     return SAGADA_MATCH_METHOD_NA;
 }
 
-void sagada_format_allow_header(int64_t allow_mask, gs_rref out) {
-    static const int order[] = {
-        SAGADA_METHOD_GET, SAGADA_METHOD_HEAD, SAGADA_METHOD_POST,
-        SAGADA_METHOD_PUT, SAGADA_METHOD_PATCH, SAGADA_METHOD_DELETE,
-        SAGADA_METHOD_OPTIONS, SAGADA_METHOD_TRACE, SAGADA_METHOD_CONNECT
-    };
-    sg_buf_t b;
-    sg_buf_init(&b);
-    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
-        if (allow_mask & (1LL << order[i])) {
-            if (b.len > 0) sg_buf_append_cstr(&b, ", ");
-            sg_buf_append_cstr(&b, sg_method_name_cstr(order[i]));
-        }
-    }
-    sg_rref_append(out, b.data, b.len);
-    sg_buf_free(&b);
-}
-
-/* ==========================================================================
- * Built-in Layer Execution (BEFORE & AFTER Phases)
- * ========================================================================== */
-
-static bool sg_cors_origin_allowed(const sg_layer_t *l, const uint8_t *origin, int64_t olen,
-                                   sg_buf_t *out_origin) {
-    sg_buf_clear(out_origin);
-    if (l->s1.len == 1 && l->s1.data[0] == '*') {
-        if (l->bool_param && origin && olen > 0) {
-            sg_buf_set(out_origin, origin, olen);
-        } else {
-            sg_buf_append_u8(out_origin, '*');
-        }
-        return true;
-    }
-    if (!origin || olen <= 0) return false;
-    if (sg_eq(l->s1.data, l->s1.len, origin, olen)) {
-        sg_buf_set(out_origin, origin, olen);
-        return true;
-    }
-    return false;
-}
-
-uint64_t sagada_router_run_layer_before(uint64_t router_h, int64_t route_id, int64_t idx,
-                                        uint64_t req_h, uint64_t metrics_h) {
-    if (!router_h || !req_h) return 0;
-    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
-    sg_rwlock_rdlock(&rt->lock);
-    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
-    if (!l) {
-        sg_rwlock_rdunlock(&rt->lock);
-        return 0;
-    }
-
-    uint64_t short_resp = 0;
-    switch (l->kind) {
-        case SAGADA_LAYER_REQUEST_ID: {
-            const uint8_t *hdr_name = l->s1.data ? l->s1.data : (const uint8_t *)"X-Request-Id";
-            const uint8_t *val = NULL;
-            int64_t vlen = 0;
-            sg_buf_t idbuf;
-            sg_buf_init(&idbuf);
-            if (sg_req_get_header_raw(req_h, (const char *)hdr_name, &val, &vlen) && vlen > 0) {
-                sg_buf_set(&idbuf, val, vlen);
-            } else {
-                sg_next_request_id_buf(&idbuf);
-            }
-            sg_req_ext_set_internal(req_h, (const uint8_t *)"sagada.request_id", 17,
-                                    idbuf.data, idbuf.len);
-            sg_buf_free(&idbuf);
-            break;
-        }
-        case SAGADA_LAYER_CORS: {
-            /* Preflight OPTIONS request with Origin & Access-Control-Request-Method */
-            if (sagada_req_method(req_h) == SAGADA_METHOD_OPTIONS) {
-                const uint8_t *origin = NULL, *acrm = NULL;
-                int64_t olen = 0, mlen = 0;
-                bool has_origin = sg_req_get_header_raw(req_h, "origin", &origin, &olen);
-                bool has_acrm   = sg_req_get_header_raw(req_h, "access-control-request-method", &acrm, &mlen);
-                if (has_origin && has_acrm) {
-                    sg_buf_t allow_o;
-                    sg_buf_init(&allow_o);
-                    if (sg_cors_origin_allowed(l, origin, olen, &allow_o)) {
-                        short_resp = sagada_resp_create(204);
-                        sg_resp_set_header_cstr(short_resp, "Access-Control-Allow-Origin",
-                                                allow_o.data, allow_o.len);
-                        sg_resp_set_header_cstr(short_resp, "Access-Control-Allow-Methods",
-                                                l->s2.data, l->s2.len);
-                        sg_resp_set_header_cstr(short_resp, "Access-Control-Allow-Headers",
-                                                l->s3.data, l->s3.len);
-                        if (l->bool_param) {
-                            sg_resp_set_header_cstr(short_resp, "Access-Control-Allow-Credentials",
-                                                    (const uint8_t *)"true", 4);
-                        }
-                        if (l->i64_param > 0) {
-                            char age[32];
-                            int an = snprintf(age, sizeof(age), "%lld", (long long)l->i64_param);
-                            if (an > 0) {
-                                sg_resp_set_header_cstr(short_resp, "Access-Control-Max-Age",
-                                                        (const uint8_t *)age, (int64_t)an);
-                            }
-                        }
-                        sg_resp_set_header_cstr(short_resp, "Vary", (const uint8_t *)"Origin", 6);
-                    }
-                    sg_buf_free(&allow_o);
-                }
-            }
-            break;
-        }
-        case SAGADA_LAYER_BODY_LIMIT: {
-            if (l->i64_param > 0 && sagada_req_body_len(req_h) > l->i64_param) {
-                if (metrics_h) sagada_metrics_on_body_limit(metrics_h);
-                short_resp = sagada_resp_create(413);
-                sg_resp_set_header_cstr(short_resp, "Content-Type",
-                                        (const uint8_t *)"text/plain; charset=utf-8", 25);
-                sagada_bytes_t msg = { (const uint8_t *)"Payload Too Large", 17 };
-                sagada_resp_set_body(short_resp, msg);
-            }
-            break;
-        }
-        case SAGADA_LAYER_RATE_LIMIT: {
-            if (l->u64_param != 0 && !sagada_limiter_try_acquire(l->u64_param, 1)) {
-                if (metrics_h) sagada_metrics_on_rate_limited(metrics_h);
-                short_resp = sagada_resp_create(429);
-                sg_resp_set_header_cstr(short_resp, "Content-Type",
-                                        (const uint8_t *)"text/plain; charset=utf-8", 25);
-                int64_t retry = sagada_limiter_retry_after_secs(l->u64_param);
-                char rbuf[32];
-                int rn = snprintf(rbuf, sizeof(rbuf), "%lld", (long long)(retry > 0 ? retry : 1));
-                if (rn > 0) {
-                    sg_resp_set_header_cstr(short_resp, "Retry-After",
-                                            (const uint8_t *)rbuf, (int64_t)rn);
-                }
-                sagada_bytes_t msg = { (const uint8_t *)"Too Many Requests", 17 };
-                sagada_resp_set_body(short_resp, msg);
-            }
-            break;
-        }
-        case SAGADA_LAYER_TRACE_CONTEXT:
-        case SAGADA_LAYER_TRACE_JSON: {
-            sg_w3c_apply_before(req_h);
-            break;
-        }
-        default:
-            break;
-    }
-
-    sg_rwlock_rdunlock(&rt->lock);
-    return short_resp;
-}
-
-
-static int sg_select_encoding(const uint8_t *ae, int64_t len) {
-    /* Returns 1 for gzip, 2 for deflate, 0 for none. Respects ;q=0 rejection. */
-    if (!ae || len <= 0) return 0;
-    bool has_gzip = false;
-    bool has_deflate = false;
-    int64_t i = 0;
-    while (i < len) {
-        while (i < len && (ae[i] == ' ' || ae[i] == '	' || ae[i] == ',')) i++;
-        int64_t start = i;
-        while (i < len && ae[i] != ',') i++;
-        int64_t end = i;
-        while (end > start && (ae[end - 1] == ' ' || ae[end - 1] == '	')) end--;
-        if (end <= start) continue;
-
-        /* Split optional ;q=... parameter */
-        int64_t tok_end = start;
-        while (tok_end < end && ae[tok_end] != ';') tok_end++;
-        int64_t tok_trim = tok_end;
-        while (tok_trim > start && (ae[tok_trim - 1] == ' ' || ae[tok_trim - 1] == '	')) tok_trim--;
-
-        bool q_zero = false;
-        if (tok_end < end) {
-            for (int64_t p = tok_end + 1; p + 2 < end; p++) {
-                if ((ae[p] == 'q' || ae[p] == 'Q') && ae[p + 1] == '=') {
-                    int64_t qv = p + 2;
-                    if (qv < end && ae[qv] == '0') {
-                        q_zero = true;
-                        for (int64_t qk = qv + 1; qk < end && ae[qk] != ';'; qk++) {
-                            if (ae[qk] >= '1' && ae[qk] <= '9') { q_zero = false; break; }
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        if (q_zero) continue;
-
-        int64_t tlen = tok_trim - start;
-        if (sg_ieq(ae + start, tlen, (const uint8_t *)"gzip", 4) ||
-            sg_ieq(ae + start, tlen, (const uint8_t *)"x-gzip", 6)) {
-            has_gzip = true;
-        } else if (sg_ieq(ae + start, tlen, (const uint8_t *)"deflate", 7)) {
-            has_deflate = true;
-        }
-    }
-    if (has_gzip) return 1;
-    if (has_deflate) return 2;
-    return 0;
-}
-
-static bool sg_contains_token_icase(const uint8_t *s, int64_t slen, const char *needle) {
-    int64_t nlen = (int64_t)strlen(needle);
-    if (!s || slen < nlen) return false;
-    for (int64_t i = 0; i + nlen <= slen; i++) {
-        if (sg_ieq(s + i, nlen, (const uint8_t *)needle, nlen)) return true;
-    }
-    return false;
-}
-
-void sagada_router_run_layer_after(uint64_t router_h, int64_t route_id, int64_t idx,
-                                   uint64_t req_h, uint64_t resp_h, int64_t elapsed_us) {
-    if (!router_h || !req_h || !resp_h) return;
-    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
-    sg_rwlock_rdlock(&rt->lock);
-    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
-    if (!l) {
-        sg_rwlock_rdunlock(&rt->lock);
-        return;
-    }
-
-    switch (l->kind) {
-        case SAGADA_LAYER_REQUEST_ID: {
-            const uint8_t *val = NULL;
-            int64_t vlen = 0;
-            if (sg_req_ext_get_internal(req_h, "sagada.request_id", &val, &vlen) && vlen > 0) {
-                const char *hdr = l->s1.data ? (const char *)l->s1.data : "X-Request-Id";
-                sg_resp_set_header_cstr(resp_h, hdr, val, vlen);
-            }
-            break;
-        }
-        case SAGADA_LAYER_CORS: {
-            const uint8_t *origin = NULL;
-            int64_t olen = 0;
-            bool has_origin = sg_req_get_header_raw(req_h, "origin", &origin, &olen);
-            sg_buf_t allow_o;
-            sg_buf_init(&allow_o);
-            if ((has_origin || (l->s1.len == 1 && l->s1.data[0] == '*')) &&
-                sg_cors_origin_allowed(l, origin, olen, &allow_o)) {
-                if (!sg_resp_has_header_cstr(resp_h, "Access-Control-Allow-Origin")) {
-                    sg_resp_set_header_cstr(resp_h, "Access-Control-Allow-Origin",
-                                            allow_o.data, allow_o.len);
-                }
-                if (l->s4.len > 0 && !sg_resp_has_header_cstr(resp_h, "Access-Control-Expose-Headers")) {
-                    sg_resp_set_header_cstr(resp_h, "Access-Control-Expose-Headers",
-                                            l->s4.data, l->s4.len);
-                }
-                if (l->bool_param && !sg_resp_has_header_cstr(resp_h, "Access-Control-Allow-Credentials")) {
-                    sg_resp_set_header_cstr(resp_h, "Access-Control-Allow-Credentials",
-                                            (const uint8_t *)"true", 4);
-                }
-                if (has_origin && !sg_resp_has_header_cstr(resp_h, "Vary")) {
-                    sg_resp_set_header_cstr(resp_h, "Vary", (const uint8_t *)"Origin", 6);
-                }
-            }
-            sg_buf_free(&allow_o);
-            break;
-        }
-        case SAGADA_LAYER_SET_HEADER: {
-            if (l->s1.len > 0) {
-                const char *key = (const char *)l->s1.data;
-                if (!l->bool_param || !sg_resp_has_header_cstr(resp_h, key)) {
-                    sg_resp_set_header_cstr(resp_h, key, l->s2.data, l->s2.len);
-                }
-            }
-            break;
-        }
-        case SAGADA_LAYER_COMPRESSION: {
-            int64_t status = sagada_resp_status(resp_h);
-            if (sagada_resp_is_upgraded(resp_h) || status < 200 || status == 204 || status == 304) {
-                break;
-            }
-            if (sg_resp_has_header_cstr(resp_h, "Content-Encoding")) {
-                break;
-            }
-            const uint8_t *body = NULL;
-            int64_t blen = 0;
-            sg_resp_get_body_raw(resp_h, &body, &blen);
-            if (blen <= 0 || blen < l->i64_param) {
-                break;
-            }
-            const uint8_t *ae = NULL;
-            int64_t aelen = 0;
-            if (!sg_req_get_header_raw(req_h, "accept-encoding", &ae, &aelen)) {
-                break;
-            }
-            int enc = sg_select_encoding(ae, aelen);
-            if (enc == 0) break;
-
-            sg_buf_t comp;
-            sg_buf_init(&comp);
-            if (enc == 1) {
-                sg_gzip_compress_buf(body, blen, &comp);
-            } else {
-                sg_deflate_compress_buf(body, blen, &comp);
-            }
-            if (comp.len > 0) {
-                sg_resp_set_body_internal(resp_h, comp.data, comp.len);
-                if (enc == 1) {
-                    sg_resp_set_header_cstr(resp_h, "Content-Encoding", (const uint8_t *)"gzip", 4);
-                } else {
-                    sg_resp_set_header_cstr(resp_h, "Content-Encoding", (const uint8_t *)"deflate", 7);
-                }
-                const uint8_t *vary = NULL;
-                int64_t vlen = 0;
-                if (sg_resp_get_header_raw(resp_h, "Vary", &vary, &vlen) && vlen > 0) {
-                    if (!sg_contains_token_icase(vary, vlen, "accept-encoding")) {
-                        sg_buf_t nv;
-                        sg_buf_init(&nv);
-                        sg_buf_append(&nv, vary, vlen);
-                        sg_buf_append_cstr(&nv, ", Accept-Encoding");
-                        sg_resp_set_header_cstr(resp_h, "Vary", nv.data, nv.len);
-                        sg_buf_free(&nv);
-                    }
-                } else {
-                    sg_resp_set_header_cstr(resp_h, "Vary", (const uint8_t *)"Accept-Encoding", 15);
-                }
-            }
-            sg_buf_free(&comp);
-            break;
-        }
-        case SAGADA_LAYER_TRACE: {
-            if (l->bool_param) {
-                const uint8_t *path = NULL;
-                int64_t plen = 0;
-                sg_req_get_path_raw(req_h, &path, &plen);
-                fprintf(stderr, "[sagada] %s %.*s -> %lld (%lld us)\n",
-                        sg_method_name_cstr(sagada_req_method(req_h)),
-                        (int)plen, (const char *)path,
-                        (long long)sagada_resp_status(resp_h),
-                        (long long)elapsed_us);
-            }
-            break;
-        }
-        case SAGADA_LAYER_TRACE_CONTEXT: {
-            sg_w3c_apply_after(req_h, resp_h);
-            break;
-        }
-        case SAGADA_LAYER_TRACE_JSON: {
-            sg_w3c_apply_after(req_h, resp_h);
-            sg_trace_emit_json(req_h, resp_h, elapsed_us, l->u64_param, l->bool_param);
-            break;
-        }
-        default:
-            break;
-    }
-
-    sg_rwlock_rdunlock(&rt->lock);
-}

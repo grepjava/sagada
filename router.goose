@@ -78,11 +78,26 @@ extern fn sagada_router_layer_count(router_h: u64, route_id: i64) -> i64;
 extern fn sagada_router_layer_kind(router_h: u64, route_id: i64, idx: i64) -> i64;
 extern fn sagada_router_layer_param_i64(router_h: u64, route_id: i64, idx: i64) -> i64;
 extern fn sagada_router_layer_param_u64(router_h: u64, route_id: i64, idx: i64) -> u64;
-extern fn sagada_router_run_layer_before(router_h: u64, route_id: i64, idx: i64,
-                                         req_h: u64, metrics_h: u64) -> u64;
-extern fn sagada_router_run_layer_after(router_h: u64, route_id: i64, idx: i64,
-                                        req_h: u64, resp_h: u64, elapsed_us: i64);
-extern fn sagada_format_allow_header(allow_mask: i64, out: u8[>..]&);
+extern fn sagada_router_layer_param_bool(router_h: u64, route_id: i64, idx: i64) -> bool;
+extern fn sagada_router_layer_param_str(router_h: u64, route_id: i64, idx: i64, slot: i64, out: u8[>..]&);
+
+fn sagada_format_allow_header(allow_mask: i64, out: u8[>..]&) {
+    let order: i64[9] = [
+        METHOD_GET, METHOD_HEAD, METHOD_POST, METHOD_PUT, METHOD_PATCH,
+        METHOD_DELETE, METHOD_OPTIONS, METHOD_TRACE, METHOD_CONNECT
+    ];
+    let start = out.len;
+    var i: i64 = 0;
+    while i < 9 {
+        let m = order[i];
+        if (allow_mask & ((1 as i64) << m)) != 0 {
+            if out.len > start { out.append(", "); }
+            let mn = method_name(m);
+            out.append(mn[..]);
+        }
+        i += 1;
+    }
+}
 
 // ============================================================================
 // Router Construction & Route Registration

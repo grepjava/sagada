@@ -1125,7 +1125,7 @@ uint64_t sagada_h2_conn_pop_ready_stream(uint64_t h2_h, int64_t *stream_id_out) 
                 sg_kv_t *kv = &s->req_headers.items[k];
                 if (sg_eq(kv->key.data, kv->key.len, (const uint8_t *)":method", 7)) {
                     sagada_bytes_t mb = { kv->val.data, kv->val.len };
-                    int64_t m = sagada_method_parse(mb);
+                    int64_t m = sg_method_parse(mb);
                     if (m > 0) method = m;
                 } else if (sg_eq(kv->key.data, kv->key.len, (const uint8_t *)":path", 5)) {
                     if (kv->val.len > 0) { path = kv->val.data; path_len = kv->val.len; }

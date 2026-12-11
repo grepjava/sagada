@@ -14,6 +14,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -244,56 +245,58 @@ static inline void sg_rref_append(gs_rref out, const void *data, int64_t len) {
     }
 }
 
-/* Internal bridge between sagada_http.c and sagada_router.c */
+static inline int64_t sg_method_parse(sagada_bytes_t s) {
+    if (sg_eq(s.data, s.len, (const uint8_t *)"GET", 3))     return SAGADA_METHOD_GET;
+    if (sg_eq(s.data, s.len, (const uint8_t *)"POST", 4))    return SAGADA_METHOD_POST;
+    if (sg_eq(s.data, s.len, (const uint8_t *)"PUT", 3))     return SAGADA_METHOD_PUT;
+    if (sg_eq(s.data, s.len, (const uint8_t *)"PATCH", 5))   return SAGADA_METHOD_PATCH;
+    if (sg_eq(s.data, s.len, (const uint8_t *)"DELETE", 6))  return SAGADA_METHOD_DELETE;
+    if (sg_eq(s.data, s.len, (const uint8_t *)"HEAD", 4))    return SAGADA_METHOD_HEAD;
+    if (sg_eq(s.data, s.len, (const uint8_t *)"OPTIONS", 7)) return SAGADA_METHOD_OPTIONS;
+    if (sg_eq(s.data, s.len, (const uint8_t *)"TRACE", 5))   return SAGADA_METHOD_TRACE;
+    if (sg_eq(s.data, s.len, (const uint8_t *)"CONNECT", 7)) return SAGADA_METHOD_CONNECT;
+    return -1;
+}
+
+static inline bool sg_parse_i64(sagada_bytes_t s, int64_t *out_val) {
+    if (!out_val || s.len <= 0 || !s.data) return false;
+    int64_t i = 0;
+    bool neg = false;
+    if (s.data[i] == '-') { neg = true; i++; }
+    else if (s.data[i] == '+') { i++; }
+    if (i >= s.len) return false;
+    uint64_t acc = 0;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    for (; i < s.len; i++) {
+        uint8_t c = s.data[i];
+        if (c < '0' || c > '9') return false;
+        uint64_t d = (uint64_t)(c - '0');
+        if (acc > (limit - d) / 10ULL) return false;
+        acc = acc * 10ULL + d;
+    }
+    if (neg) *out_val = (acc == (uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)acc;
+    else *out_val = (int64_t)acc;
+    return true;
+}
+
+/* Internal bridge between sagada_http.c, sagada_router.c, sagada_h2.c, sagada_h3.c */
 void sg_req_get_path_raw(uint64_t req_h, const uint8_t **data_out, int64_t *len_out);
-void sg_req_get_matched_path_raw(uint64_t req_h, const uint8_t **data_out, int64_t *len_out);
-bool sg_req_get_header_raw(uint64_t req_h, const char *key,
-                           const uint8_t **val_out, int64_t *len_out);
 void sg_req_set_path_internal(uint64_t req_h, const uint8_t *data, int64_t len);
 void sg_req_clear_params_internal(uint64_t req_h);
 void sg_req_add_param_internal(uint64_t req_h,
                                const uint8_t *k, int64_t klen,
                                const uint8_t *v, int64_t vlen);
 void sg_req_set_matched_path_internal(uint64_t req_h, const uint8_t *data, int64_t len);
-void sg_req_ext_set_internal(uint64_t req_h,
-                             const uint8_t *k, int64_t klen,
-                             const uint8_t *v, int64_t vlen);
-bool sg_req_ext_get_internal(uint64_t req_h, const char *key,
-                             const uint8_t **val_out, int64_t *len_out);
-void sg_resp_set_header_cstr(uint64_t resp_h, const char *key, const uint8_t *val, int64_t vlen);
-bool sg_resp_has_header_cstr(uint64_t resp_h, const char *key);
-void sg_next_request_id_buf(sg_buf_t *out);
-const char *sg_method_name_cstr(int64_t method);
-
 void sg_resp_get_body_raw(uint64_t resp_h, const uint8_t **data_out, int64_t *len_out);
-void sg_resp_set_body_internal(uint64_t resp_h, const uint8_t *data, int64_t len);
-bool sg_resp_get_header_raw(uint64_t resp_h, const char *key,
-                            const uint8_t **val_out, int64_t *len_out);
 bool sg_resp_get_header_at_raw(uint64_t resp_h, int64_t idx,
                                const uint8_t **k_out, int64_t *klen_out,
                                const uint8_t **v_out, int64_t *vlen_out);
 void sg_random_bytes(uint8_t *out, size_t n);
-void sg_deflate_compress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out);
-void sg_gzip_compress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out);
-bool sg_deflate_decompress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out, int64_t max_out);
-bool sg_gzip_decompress_buf(const uint8_t *in, int64_t in_len, sg_buf_t *out, int64_t max_out);
-
 
 /* Shared internal bridges for QUIC / HTTP/3 / QPACK */
 void   *sg_tls_ctx_new_ssl(uint64_t ctx_h);
 int64_t sg_hp_huff_encoded_len(const uint8_t *src, int64_t len);
 void    sg_hp_huff_encode(const uint8_t *src, int64_t len, sg_buf_t *out);
 bool    sg_hp_huff_decode(const uint8_t *src, int64_t len, sg_buf_t *out);
-
-/* Shared internal bridges for Phase 10 Observability (sagada_obs.c) */
-bool sg_w3c_parse_traceparent_raw(const uint8_t *hdr, int64_t len,
-                                  char trace_id_out[33],
-                                  char parent_id_out[17],
-                                  char flags_out[3]);
-void sg_w3c_apply_before(uint64_t req_h);
-void sg_w3c_apply_after(uint64_t req_h, uint64_t resp_h);
-void sg_log_sink_push_internal(uint64_t sink_h, const uint8_t *data, int64_t len);
-void sg_trace_emit_json(uint64_t req_h, uint64_t resp_h, int64_t elapsed_us,
-                        uint64_t sink_h, bool emit_stderr);
 
 #endif /* SAGADA_INTERNAL_H */

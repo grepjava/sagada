@@ -59,128 +59,88 @@ static void test_http_engine(void) {
     struct audit_buf out = {0};
 
     uint64_t req = sagada_req_create();
-    const char *raw =
-        "POST /api/upload?tag=a%20b&tag=c&n=42 HTTP/1.1\r\n"
-        "Host: localhost\r\n"
-        "Cookie: sid=xyz123; theme=dark\r\n"
-        "Transfer-Encoding: chunked\r\n"
-        "Expect: 100-continue\r\n"
-        "Content-Type: multipart/form-data; boundary=----B\r\n\r\n";
-
-    int64_t consumed = sagada_req_parse_head(req, sb(raw), 100, 65536, 8192);
-    assert(consumed == (int64_t)strlen(raw));
+    assert(req != 0);
+    sagada_req_set_head_meta(req, SAGADA_METHOD_POST, 1, true, true, true, -1,
+                             sb("/api/upload?tag=a%20b&n=42"));
+    sagada_req_add_header(req, sb("Host"), sb("localhost"));
+    sagada_req_add_header(req, sb("X-Multi"), sb("one"));
+    sagada_req_add_header(req, sb("x-multi"), sb("two"));
     assert(sagada_req_method(req) == SAGADA_METHOD_POST);
     assert(sagada_req_is_chunked(req));
     assert(sagada_req_expect_continue(req));
-
-    /* Feed multipart body via chunked encoding (split across two chunks) */
-    const char *mp =
-        "------B\r\n"
-        "Content-Disposition: form-data; name=\"title\"\r\n\r\n"
-        "Sagada\r\n"
-        "------B\r\n"
-        "Content-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n"
-        "Content-Type: text/plain\r\n\r\n"
-        "HELLO\r\n"
-        "------B--\r\n";
-    size_t mp_len = strlen(mp);
-    char chunked[1024];
-    int n = snprintf(chunked, sizeof(chunked), "%zx\r\n%s\r\n0\r\n\r\n", mp_len, mp);
-    assert(n > 0 && (size_t)n < sizeof(chunked));
-
-    /* Feed byte-by-byte to stress incremental chunked parser */
-    int64_t chk_rc = 0;
-    for (int i = 0; i < n; i++) {
-        sagada_bytes_t one = { (const uint8_t *)&chunked[i], 1 };
-        int64_t c = 0;
-        chk_rc = sagada_req_feed_chunked(req, one, 1024 * 1024, &c);
-        assert(chk_rc >= 0);
-    }
-    assert(chk_rc == 1);
-
-    /* Query & cookies & multipart */
-    ab_reset(&out);
-    assert(sagada_req_query_get(req, sb("tag"), &out));
-    assert(strcmp((char *)out.data, "a b") == 0);
-    assert(sagada_req_query_count_for(req, sb("tag")) == 2);
+    assert(sagada_req_header_count_for(req, sb("x-multi")) == 2);
 
     ab_reset(&out);
-    assert(sagada_req_cookie_get(req, sb("sid"), &out));
-    assert(strcmp((char *)out.data, "xyz123") == 0);
-
-    assert(sagada_req_multipart_count(req) == 2);
+    sagada_req_path(req, &out);
+    assert(strcmp((char *)out.data, "/api/upload") == 0);
     ab_reset(&out);
-    assert(sagada_req_multipart_filename(req, 1, &out));
-    assert(strcmp((char *)out.data, "a.txt") == 0);
-    ab_reset(&out);
-    assert(sagada_req_multipart_data(req, 1, &out));
-    assert(strcmp((char *)out.data, "HELLO") == 0);
+    sagada_req_raw_query(req, &out);
+    assert(strcmp((char *)out.data, "tag=a%20b&n=42") == 0);
 
-    /* Extensions & Base64 */
+    assert(sagada_req_append_body(req, sb("hello "), 1024) == 6);
+    assert(sagada_req_append_body(req, sb("world"), 1024) == 11);
+    assert(sagada_req_append_body(req, sb("toolong"), 12) == -413);
+    ab_reset(&out);
+    sagada_req_body(req, &out);
+    assert(strcmp((char *)out.data, "hello world") == 0);
+
+    /* Head accumulator & chunked state persistence */
+    assert(sagada_req_head_acc_append(req, sb("GET / HTTP/1.1\r\n"), 64) == 16);
+    ab_reset(&out);
+    sagada_req_head_acc_read(req, &out);
+    assert(out.len == 16);
+    sagada_req_head_acc_clear(req);
+    sagada_req_chk_set(req, 2, 17, sb("11"));
+    int64_t cst = 0, crem = 0;
+    ab_reset(&out);
+    sagada_req_chk_get(req, &cst, &crem, &out);
+    assert(cst == 2 && crem == 17 && strcmp((char *)out.data, "11") == 0);
+
+    /* Params & Extensions */
+    sagada_req_add_param(req, sb("id"), sb("42%2Fok"));
+    ab_reset(&out);
+    assert(sagada_req_param_get(req, sb("id"), &out) && strcmp((char *)out.data, "42/ok") == 0);
     sagada_req_ext_set(req, sb("user"), sb("alice"));
     sagada_req_ext_set_i64(req, sb("uid"), 7);
     int64_t uid = 0;
     assert(sagada_req_ext_get_i64(req, sb("uid"), &uid) && uid == 7);
 
-    ab_reset(&out);
-    sagada_base64_encode(sb("sagada:goose"), &out);
-    struct audit_buf dec = {0};
-    assert(sagada_base64_decode((sagada_bytes_t){ out.data, out.len }, &dec));
-    assert(strcmp((char *)dec.data, "sagada:goose") == 0);
-    ab_free(&dec);
-
-    /* Response serialization & HEAD stripping */
+    /* Response handle */
     uint64_t resp = sagada_resp_create(200);
     sagada_resp_set_header(resp, sb("Content-Type"), sb("text/plain"));
     sagada_resp_set_body(resp, sb("hello world"));
     sagada_resp_set_head_only(resp, true);
+    assert(sagada_resp_is_head_only(resp));
+    assert(sagada_resp_body_len(resp) == 11);
     ab_reset(&out);
-    sagada_resp_serialize(resp, true, &out);
-    assert(strstr((char *)out.data, "Content-Length: 11\r\n") != NULL);
-    assert(strstr((char *)out.data, "hello world") == NULL);
+    assert(sagada_resp_header_get(resp, sb("content-type"), &out));
+    assert(strcmp((char *)out.data, "text/plain") == 0);
 
     sagada_resp_destroy(resp);
     sagada_req_destroy(req);
     ab_free(&out);
 }
 
-static void test_ws_engine(void) {
+static void test_bufbag_engine(void) {
     struct audit_buf out = {0};
-    sagada_ws_accept_key(sb("dGhlIHNhbXBsZSBub25jZQ=="), &out);
-    assert(strcmp((char *)out.data, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0);
-
-    uint64_t dec = sagada_ws_decoder_create(1024 * 1024);
-    struct audit_buf wire = {0};
-    sagada_ws_encode_frame(SAGADA_WS_TEXT, sb("hello "), false, true, 0x12345678u, &wire);
-    sagada_ws_encode_frame(0, sb("world!"), true, true, 0x9abcdef0u, &wire);
-    sagada_ws_encode_close(1000, sb("bye"), true, 0x11223344u, &wire);
-
-    /* Feed 1 byte at a time to verify incremental reassembly */
-    int messages = 0;
-    for (int64_t i = 0; i < wire.len; i++) {
-        sagada_bytes_t one = { wire.data + i, 1 };
-        sagada_ws_decoder_feed(dec, one);
-        for (;;) {
-            int64_t code = 0, plen = 0;
-            int64_t kind = sagada_ws_decoder_poll(dec, &code, &plen);
-            if (kind == SAGADA_WS_INCOMPLETE) break;
-            assert(kind > 0);
-            ab_reset(&out);
-            sagada_ws_decoder_payload(dec, &out);
-            if (messages == 0) {
-                assert(kind == SAGADA_WS_TEXT);
-                assert(plen == 12 && strcmp((char *)out.data, "hello world!") == 0);
-            } else if (messages == 1) {
-                assert(kind == SAGADA_WS_CLOSE && code == 1000);
-                assert(strcmp((char *)out.data, "bye") == 0);
-            }
-            messages++;
-        }
-    }
-    assert(messages == 2);
-
-    sagada_ws_decoder_destroy(dec);
-    ab_free(&wire);
+    uint64_t bag = sagada_bufbag_create(3, 2);
+    assert(bag != 0);
+    sagada_bufbag_append(bag, 0, sb("hello "));
+    sagada_bufbag_append(bag, 0, sb("world!"));
+    assert(sagada_bufbag_len(bag, 0) == 12);
+    sagada_bufbag_consume(bag, 0, 6);
+    assert(sagada_bufbag_len(bag, 0) == 6);
+    ab_reset(&out);
+    sagada_bufbag_read(bag, 0, &out);
+    assert(strcmp((char *)out.data, "world!") == 0);
+    sagada_bufbag_set(bag, 1, sb("abc"));
+    sagada_bufbag_clear(bag, 1);
+    assert(sagada_bufbag_len(bag, 1) == 0);
+    sagada_bufbag_set_i64(bag, 0, 42);
+    sagada_bufbag_set_i64(bag, 1, -7);
+    assert(sagada_bufbag_get_i64(bag, 0) == 42);
+    assert(sagada_bufbag_get_i64(bag, 1) == -7);
+    sagada_bufbag_destroy(bag);
     ab_free(&out);
 }
 
@@ -218,23 +178,15 @@ static void *stress_worker(void *arg) {
         int64_t rc = sagada_router_match(sc->router, req, &hid, &rid, &allow, &head_fb);
         assert(rc == SAGADA_MATCH_OK || rc == SAGADA_MATCH_METHOD_NA);
 
-        int64_t lc = sagada_router_layer_count(sc->router, rc == SAGADA_MATCH_OK ? rid : 0);
-        uint64_t short_resp = 0;
-        int64_t entered = 0;
+        int64_t eff_rid = (rc == SAGADA_MATCH_OK) ? rid : 0;
+        int64_t lc = sagada_router_layer_count(sc->router, eff_rid);
         for (int64_t k = 0; k < lc; k++) {
-            short_resp = sagada_router_run_layer_before(
-                sc->router, rc == SAGADA_MATCH_OK ? rid : 0, k, req, sc->metrics
-            );
-            entered++;
-            if (short_resp != 0) break;
+            int64_t kind = sagada_router_layer_kind(sc->router, eff_rid, k);
+            assert(kind > 0);
+            (void)sagada_router_layer_param_bool(sc->router, eff_rid, k);
+            ab_reset(&out);
+            sagada_router_layer_param_str(sc->router, eff_rid, k, 1, &out);
         }
-        uint64_t resp = short_resp ? short_resp : sagada_resp_create(200);
-        for (int64_t k = entered - 1; k >= 0; k--) {
-            sagada_router_run_layer_after(
-                sc->router, rc == SAGADA_MATCH_OK ? rid : 0, k, req, resp, 42
-            );
-        }
-        sagada_resp_destroy(resp);
 
         /* Concurrent StateStore, RateLimiter, Metrics, RequestId */
         sagada_state_incr(sc->state, sb("hits"), 1);
@@ -300,6 +252,8 @@ static void test_concurrent_router_and_state(void) {
 static void test_crypto_gzip_engine(void) {
     struct audit_buf out = {0};
     struct audit_buf out2 = {0};
+    struct audit_buf key = {0};
+    struct audit_buf nonce = {0};
 
     /* NIST FIPS 180-4 SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223... */
     sagada_sha256(sb("abc"), &out);
@@ -307,53 +261,43 @@ static void test_crypto_gzip_engine(void) {
     assert(out.data[0] == 0xba && out.data[1] == 0x78 && out.data[2] == 0x16 && out.data[3] == 0xbf);
     assert(out.data[31] == 0xad);
 
-    /* Signed cookie sign / verify / tamper / name-swap */
+    /* RFC 4231 HMAC-SHA256 */
     ab_reset(&out);
-    sagada_cookie_sign(sb("key-secret-1"), sb("sid"), sb("user=42"), &out);
-    assert(out.len > 44);
-    ab_reset(&out2);
-    assert(sagada_cookie_verify(sb("key-secret-1"), sb("sid"), (sagada_bytes_t){ out.data, out.len }, &out2));
-    assert(strcmp((char *)out2.data, "user=42") == 0);
-    ab_reset(&out2);
-    assert(!sagada_cookie_verify(sb("key-secret-1"), sb("other"), (sagada_bytes_t){ out.data, out.len }, &out2));
+    sagada_hmac_sha256(sb("key"), sb("The quick brown fox jumps over the lazy dog"), &out);
+    assert(out.len == 32);
+    assert(out.data[0] == 0xf7 && out.data[1] == 0xbc && out.data[31] == 0xd8);
 
-    /* Private AEAD cookie encrypt / decrypt / AAD-swap / tag-tamper */
+    /* ChaCha20-Poly1305 AEAD seal / open / empty plaintext / AAD mismatch / tag tamper */
+    sagada_sha256(sb("key-secret-2"), &key);
+    sagada_random_bytes(12, &nonce);
+    assert(key.len == 32 && nonce.len == 12);
+    sagada_bytes_t kb = { key.data, key.len };
+    sagada_bytes_t nb = { nonce.data, nonce.len };
+
     ab_reset(&out);
-    sagada_cookie_encrypt(sb("key-secret-2"), sb("tok"), sb("super-secret-payload"), &out);
+    assert(sagada_aead_seal(kb, nb, sb("tok"), sb("super-secret-payload"), &out));
+    assert(out.len == 20 + 16);
     ab_reset(&out2);
-    assert(sagada_cookie_decrypt(sb("key-secret-2"), sb("tok"), (sagada_bytes_t){ out.data, out.len }, &out2));
+    assert(sagada_aead_open(kb, nb, sb("tok"), (sagada_bytes_t){ out.data, out.len }, &out2));
     assert(strcmp((char *)out2.data, "super-secret-payload") == 0);
     ab_reset(&out2);
-    assert(!sagada_cookie_decrypt(sb("key-secret-2"), sb("wrong"), (sagada_bytes_t){ out.data, out.len }, &out2));
+    assert(!sagada_aead_open(kb, nb, sb("wrong"), (sagada_bytes_t){ out.data, out.len }, &out2));
     out.data[out.len - 2] ^= 1;
     ab_reset(&out2);
-    assert(!sagada_cookie_decrypt(sb("key-secret-2"), sb("tok"), (sagada_bytes_t){ out.data, out.len }, &out2));
+    assert(!sagada_aead_open(kb, nb, sb("tok"), (sagada_bytes_t){ out.data, out.len }, &out2));
 
-    /* GZIP & Deflate round-trip (empty + multi-KB repetitive payload) */
+    /* Empty plaintext AEAD round-trip */
     ab_reset(&out);
-    sagada_gzip_compress(sb(""), &out);
+    assert(sagada_aead_seal(kb, nb, sb("empty"), sb(""), &out));
+    assert(out.len == 16);
     ab_reset(&out2);
-    assert(sagada_gzip_decompress((sagada_bytes_t){ out.data, out.len }, 65536, &out2));
+    assert(sagada_aead_open(kb, nb, sb("empty"), (sagada_bytes_t){ out.data, out.len }, &out2));
     assert(out2.len == 0);
-
-    char big[4096];
-    for (int i = 0; i < (int)sizeof(big); i++) big[i] = (char)('a' + (i % 23));
-    sagada_bytes_t big_b = { (const uint8_t *)big, (int64_t)sizeof(big) };
-    ab_reset(&out);
-    sagada_gzip_compress(big_b, &out);
-    assert(out.len > 18 && out.len < 512);
-    ab_reset(&out2);
-    assert(sagada_gzip_decompress((sagada_bytes_t){ out.data, out.len }, 65536, &out2));
-    assert(out2.len == big_b.len && memcmp(out2.data, big, sizeof(big)) == 0);
-
-    ab_reset(&out);
-    sagada_deflate_compress(big_b, &out);
-    ab_reset(&out2);
-    assert(sagada_deflate_decompress((sagada_bytes_t){ out.data, out.len }, 65536, &out2));
-    assert(out2.len == big_b.len && memcmp(out2.data, big, sizeof(big)) == 0);
 
     ab_free(&out);
     ab_free(&out2);
+    ab_free(&key);
+    ab_free(&nonce);
 }
 
 struct rufh_stress_ctx {
@@ -969,105 +913,26 @@ static void test_quic_h3_wt_engine(void) {
 
 
 static void test_observability_engine(void) {
-    struct audit_buf b1 = {0}, b2 = {0}, b3 = {0};
+    struct audit_buf b1 = {0};
 
-    /* 1. W3C traceparent parsing (strict RFC / W3C Trace Context Level 1) */
-    assert(sagada_w3c_parse_traceparent(
-        sb("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
-        &b1, &b2, &b3));
-    assert(strcmp((const char *)b1.data, "4bf92f3577b34da6a3ce929d0e0e4736") == 0);
-    assert(strcmp((const char *)b2.data, "00f067aa0ba902b7") == 0);
-    assert(strcmp((const char *)b3.data, "01") == 0);
-
-    /* OWS trimmed + future version 01 with trailing extension accepted */
-    ab_reset(&b1); ab_reset(&b2); ab_reset(&b3);
-    assert(sagada_w3c_parse_traceparent(
-        sb("  01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00-future  "),
-        &b1, &b2, &b3));
-    assert(strcmp((const char *)b3.data, "00") == 0);
-
-    /* Reject version ff, uppercase hex, all-zero trace-id, all-zero parent-id, bad v00 length */
-    ab_reset(&b1); ab_reset(&b2); ab_reset(&b3);
-    assert(!sagada_w3c_parse_traceparent(sb("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), &b1, &b2, &b3));
-    assert(!sagada_w3c_parse_traceparent(sb("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"), &b1, &b2, &b3));
-    assert(!sagada_w3c_parse_traceparent(sb("00-00000000000000000000000000000000-00f067aa0ba902b7-01"), &b1, &b2, &b3));
-    assert(!sagada_w3c_parse_traceparent(sb("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"), &b1, &b2, &b3));
-    assert(!sagada_w3c_parse_traceparent(sb("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"), &b1, &b2, &b3));
-
-    /* Generate + re-parse + format */
-    ab_reset(&b1);
-    sagada_w3c_generate_traceparent(&b1);
-    assert(b1.len == 55);
-    ab_reset(&b2); ab_reset(&b3);
-    struct audit_buf b4 = {0};
-    assert(sagada_w3c_parse_traceparent((sagada_bytes_t){ b1.data, b1.len }, &b2, &b3, &b4));
-    assert(b2.len == 32 && b3.len == 16 && strcmp((const char *)b4.data, "01") == 0);
-    ab_reset(&b4);
-    assert(sagada_w3c_format_traceparent((sagada_bytes_t){ b2.data, b2.len }, (sagada_bytes_t){ b3.data, b3.len }, sb("01"), &b4));
-    assert(memcmp(b1.data, b4.data, 55) == 0);
-
-    /* W3C tracestate upsert (prepend/replace) */
-    ab_reset(&b1);
-    sagada_w3c_tracestate_upsert(sb("rojo=00f067aa,congo=t61rcWkgMzE"), sb("congo"), sb("newval"), &b1);
-    assert(strcmp((const char *)b1.data, "congo=newval,rojo=00f067aa") == 0);
-
-    /* 2. Structured JSON access log layer + W3C propagation + ring-buffer sink */
+    /* 1. Thread-safe ring-buffer AccessLogSink eviction & retrieval */
     uint64_t sink = sagada_log_sink_create(2);
-    uint64_t rt   = sagada_router_create();
-    sagada_router_add(rt, SAGADA_METHOD_GET, sb("/items/:id"), 1);
-    sagada_router_add_trace_json_layer(rt, 0, sink, false);
-    sagada_router_add_request_id_layer(rt, 0, sb("X-Request-Id"));
-
-    for (int i = 0; i < 3; i++) {
-        uint64_t req = sagada_req_create();
-        sagada_req_init_direct(req, SAGADA_METHOD_GET, sb("/items/42\"quoted"), sb(""));
-        sagada_req_set_proto(req, (i == 0) ? 1 : (i == 1 ? 2 : 3));
-        sagada_req_add_header(req, sb("traceparent"), sb("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"));
-        sagada_req_add_header(req, sb("tracestate"), sb("rojo=00f067aa"));
-
-        int64_t hid = 0, rid = 0, amask = 0;
-        bool hfb = false;
-        assert(sagada_router_match(rt, req, &hid, &rid, &amask, &hfb) == SAGADA_MATCH_OK);
-        int64_t lcnt = sagada_router_layer_count(rt, rid);
-        for (int64_t li = 0; li < lcnt; li++) {
-            assert(sagada_router_run_layer_before(rt, rid, li, req, 0) == 0);
-        }
-        uint64_t resp = sagada_resp_create(i == 2 ? 500 : 200);
-        sagada_resp_set_body(resp, sb("ok"));
-        for (int64_t li = lcnt - 1; li >= 0; li--) {
-            sagada_router_run_layer_after(rt, rid, li, req, resp, 123);
-        }
-        /* Verify response traceparent header preserves incoming trace-id and generates new span-id */
-        ab_reset(&b1);
-        assert(sagada_resp_header_get(resp, sb("traceparent"), &b1) && b1.len == 55);
-        assert(memcmp(b1.data + 3, "4bf92f3577b34da6a3ce929d0e0e4736", 32) == 0);
-        assert(memcmp(b1.data + 36, "00f067aa0ba902b7", 16) != 0);
-        ab_reset(&b1);
-        assert(sagada_resp_header_get(resp, sb("tracestate"), &b1));
-        assert(strcmp((const char *)b1.data, "rojo=00f067aa") == 0);
-
-        sagada_resp_destroy(resp);
-        sagada_req_destroy(req);
-    }
-
-    /* Ring buffer cap = 2 -> oldest evicted, entries are HTTP/2 and HTTP/3 */
+    assert(sink != 0);
+    sagada_log_sink_push(sink, sb("{\"seq\":1,\"proto\":\"HTTP/1.1\"}"));
+    sagada_log_sink_push(sink, sb("{\"seq\":2,\"proto\":\"HTTP/2\"}"));
+    sagada_log_sink_push(sink, sb("{\"seq\":3,\"proto\":\"HTTP/3\"}"));
     assert(sagada_log_sink_count(sink) == 2);
     ab_reset(&b1);
     assert(sagada_log_sink_get(sink, 0, &b1));
-    assert(strstr((const char *)b1.data, "\"proto\":\"HTTP/2\"") != NULL);
-    assert(strstr((const char *)b1.data, "\"level\":\"info\"") != NULL);
-    assert(strstr((const char *)b1.data, "\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"") != NULL);
-    assert(strstr((const char *)b1.data, "\"parent_span_id\":\"00f067aa0ba902b7\"") != NULL);
+    assert(strstr((const char *)b1.data, "\"seq\":2") != NULL);
     ab_reset(&b1);
     assert(sagada_log_sink_get(sink, 1, &b1));
-    assert(strstr((const char *)b1.data, "\"proto\":\"HTTP/3\"") != NULL);
-    assert(strstr((const char *)b1.data, "\"level\":\"error\"") != NULL);
-    assert(strstr((const char *)b1.data, "\"status\":500") != NULL);
-
-    sagada_router_destroy(rt);
+    assert(strstr((const char *)b1.data, "\"seq\":3") != NULL);
+    sagada_log_sink_clear(sink);
+    assert(sagada_log_sink_count(sink) == 0);
     sagada_log_sink_destroy(sink);
 
-    /* 3. Extended ServerMetrics + Prometheus Text Exposition 0.0.4 */
+    /* 2. Extended ServerMetrics counters + latency histogram buckets */
     uint64_t m = sagada_metrics_create();
     sagada_metrics_on_conn_open(m);
     sagada_metrics_on_request_proto(m, 1, 200, 128, 256, 450);
@@ -1079,6 +944,7 @@ static void test_observability_engine(void) {
     sagada_metrics_on_rufh_event(m, 1);
     sagada_metrics_on_rufh_event(m, 3);
     sagada_metrics_on_rufh_event(m, 2);
+    assert(sagada_metrics_total_requests(m) == 3);
     assert(sagada_metrics_http1_requests(m) == 1);
     assert(sagada_metrics_http2_requests(m) == 1);
     assert(sagada_metrics_http3_requests(m) == 1);
@@ -1089,26 +955,19 @@ static void test_observability_engine(void) {
     assert(sagada_metrics_rufh_resumed(m) == 1);
     assert(sagada_metrics_rufh_completed(m) == 1);
     assert(sagada_metrics_latency_count(m) == 3);
+    assert(sagada_metrics_latency_sum_us(m) == 14250);
     assert(sagada_metrics_latency_bucket(m, 1) == 1); /* <= 500us */
     assert(sagada_metrics_latency_bucket(m, 3) == 2); /* <= 2500us */
     assert(sagada_metrics_latency_bucket(m, 6) == 3); /* <= 25000us */
-
-    ab_reset(&b1);
-    sagada_metrics_render_prometheus(m, &b1);
-    assert(strstr((const char *)b1.data, "sagada_http_requests_total 3") != NULL);
-    assert(strstr((const char *)b1.data, "sagada_http_requests_by_protocol_total{protocol=\"http/3\"} 1") != NULL);
-    assert(strstr((const char *)b1.data, "sagada_webtransport_sessions_total 1") != NULL);
-    assert(strstr((const char *)b1.data, "sagada_rufh_uploads_total{event=\"completed\"} 1") != NULL);
-    assert(strstr((const char *)b1.data, "sagada_http_request_duration_seconds_bucket{le=\"+Inf\"} 3") != NULL);
     assert(sagada_unix_time_ms() > 1700000000000LL);
 
     sagada_metrics_destroy(m);
-    ab_free(&b1); ab_free(&b2); ab_free(&b3); ab_free(&b4);
+    ab_free(&b1);
 }
 
 int main(void) {
     test_http_engine();
-    test_ws_engine();
+    test_bufbag_engine();
     test_concurrent_router_and_state();
     test_crypto_gzip_engine();
     test_rufh_engine();

@@ -1,5 +1,5 @@
 // sagada — Axum-inspired ergonomic async web framework for Goose on baguio.
-c_sources = ["src/sagada_http.c", "src/sagada_router.c", "src/sagada_state.c", "src/sagada_ws.c", "src/sagada_crypto_gzip.c", "src/sagada_rufh.c", "src/sagada_tls.c", "src/sagada_h2.c", "src/sagada_quic.c", "src/sagada_h3.c", "src/sagada_obs.c"];
+c_sources = ["src/sagada_http.c", "src/sagada_router.c", "src/sagada_state.c", "src/sagada_crypto_gzip.c", "src/sagada_rufh.c", "src/sagada_tls.c", "src/sagada_h2.c", "src/sagada_quic.c", "src/sagada_h3.c", "src/sagada_obs.c"];
 c_include = ["include"];
 c_flags_cc = ["-O2", "-std=c11"];
 c_libs_linux = ["pthread", "ssl", "crypto"];

@@ -1,5 +1,5 @@
 // sagada/state.goose — Thread-safe StateStore (axum::extract::State),
-// Token-Bucket RateLimiter, and lock-free ServerMetrics.
+// Token-Bucket RateLimiter, lock-free ServerMetrics, and cross-yield BufBag.
 namespace sagada;
 
 import std;
@@ -73,6 +73,17 @@ extern fn sagada_metrics_latency_bucket(m_h: u64, idx: i64) -> i64;
 
 extern fn sagada_monotonic_ns() -> i64;
 extern fn sagada_next_request_id(out: u8[>..]&);
+
+extern fn sagada_bufbag_create(num_bufs: i64, num_ints: i64) -> u64;
+extern fn sagada_bufbag_destroy(bag_h: u64);
+extern fn sagada_bufbag_clear(bag_h: u64, idx: i64);
+extern fn sagada_bufbag_len(bag_h: u64, idx: i64) -> i64;
+extern fn sagada_bufbag_append(bag_h: u64, idx: i64, data: const u8[:]);
+extern fn sagada_bufbag_set(bag_h: u64, idx: i64, data: const u8[:]);
+extern fn sagada_bufbag_consume(bag_h: u64, idx: i64, n: i64);
+extern fn sagada_bufbag_read(bag_h: u64, idx: i64, out: u8[>..]&);
+extern fn sagada_bufbag_get_i64(bag_h: u64, idx: i64) -> i64;
+extern fn sagada_bufbag_set_i64(bag_h: u64, idx: i64, val: i64);
 
 // ============================================================================
 // StateStore API (Safe across all baguio worker threads)

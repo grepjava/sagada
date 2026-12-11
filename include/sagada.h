@@ -10,7 +10,6 @@
  *     nest, merge, fallback, and composable Tower-style layer stacks (sagada_router.c).
  *   - Thread-safe StateStore (rwlock KV, atomic counters, handle registry),
  *     token-bucket RateLimiter, and lock-free ServerMetrics (sagada_state.c).
- *   - RFC 6455 WebSocket handshake (SHA-1 + Base64) and frame codec (sagada_ws.c).
  */
 
 #ifndef SAGADA_H
@@ -70,16 +69,6 @@ typedef struct {
 #define SAGADA_LAYER_TRACE_CONTEXT     12
 #define SAGADA_LAYER_TRACE_JSON        13
 
-/* WebSocket frame kinds */
-#define SAGADA_WS_INCOMPLETE  0
-#define SAGADA_WS_TEXT        1
-#define SAGADA_WS_BINARY      2
-#define SAGADA_WS_CLOSE       8
-#define SAGADA_WS_PING        9
-#define SAGADA_WS_PONG        10
-#define SAGADA_WS_ERROR      -1
-#define SAGADA_WS_EOF        -2
-
 /* HTTP/2 frame types (RFC 9113 Section 6) */
 #define SAGADA_H2_DATA          0
 #define SAGADA_H2_HEADERS       1
@@ -100,39 +89,26 @@ typedef struct {
 #define SAGADA_H2_FLAG_PRIORITY    0x20
 
 /* ==========================================================================
- * HTTP Request API (src/sagada_http.c)
+ * HTTP Request & Response Storage Handles (src/sagada_http.c)
  * ========================================================================== */
 
 uint64_t sagada_req_create(void);
 void     sagada_req_destroy(uint64_t req_h);
 void     sagada_req_reset(uint64_t req_h);
 
-/* Parse HTTP/1.x request line + headers from raw bytes.
- * Returns:
- *   > 0 : bytes consumed for head (body starts at this offset)
- *     0 : incomplete (need more bytes)
- *   < 0 : parse error (negated HTTP status code, e.g., -400, -414, -431)
- */
-int64_t  sagada_req_parse_head(uint64_t req_h, sagada_bytes_t data,
-                               int64_t max_headers, int64_t max_header_bytes,
-                               int64_t max_uri_bytes);
-/* Incremental line-by-line head accumulator (pairs cleanly with baguio::BufReader::read_line).
- * Returns: 0 = need more lines, 1 = head complete & parsed, < 0 = negated HTTP status. */
-int64_t  sagada_req_feed_head_line(uint64_t req_h, sagada_bytes_t line,
-                                   int64_t max_headers, int64_t max_header_bytes,
-                                   int64_t max_uri_bytes);
-
-/* Direct construction (used by in-memory TestClient & unit tests). */
+void     sagada_req_set_head_meta(uint64_t req_h, int64_t method, int64_t http_minor,
+                                  bool keep_alive, bool is_chunked, bool expect_continue,
+                                  int64_t content_length, sagada_bytes_t target);
 void     sagada_req_init_direct(uint64_t req_h, int64_t method,
                                 sagada_bytes_t target, sagada_bytes_t body);
 void     sagada_req_add_header(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val);
-
-/* Body feeding (fixed Content-Length or incremental Transfer-Encoding: chunked). */
 int64_t  sagada_req_append_body(uint64_t req_h, sagada_bytes_t data, int64_t max_body_bytes);
-/* Feed chunked bytes. Writes consumed byte count into *consumed_out.
- * Returns: 1 = chunked stream complete, 0 = need more bytes, < 0 = negated HTTP status (-400, -413). */
-int64_t  sagada_req_feed_chunked(uint64_t req_h, sagada_bytes_t data,
-                                 int64_t max_body_bytes, int64_t *consumed_out);
+
+int64_t  sagada_req_head_acc_append(uint64_t req_h, sagada_bytes_t data, int64_t max_header_bytes);
+void     sagada_req_head_acc_read(uint64_t req_h, gs_rref out);
+void     sagada_req_head_acc_clear(uint64_t req_h);
+void     sagada_req_chk_get(uint64_t req_h, int64_t *state_out, int64_t *rem_out, gs_rref line_out);
+void     sagada_req_chk_set(uint64_t req_h, int64_t state, int64_t rem, sagada_bytes_t line);
 
 /* Request metadata getters */
 int64_t  sagada_req_method(uint64_t req_h);
@@ -172,48 +148,13 @@ void     sagada_req_add_param(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t
 int64_t  sagada_req_param_count(uint64_t req_h);
 bool     sagada_req_param_get(uint64_t req_h, sagada_bytes_t key, gs_rref out);
 
-/* Query parameters (URL-decoded, lazy-parsed) */
-int64_t  sagada_req_query_count(uint64_t req_h);
-bool     sagada_req_query_get(uint64_t req_h, sagada_bytes_t key, gs_rref out);
-int64_t  sagada_req_query_count_for(uint64_t req_h, sagada_bytes_t key);
-bool     sagada_req_query_get_at(uint64_t req_h, sagada_bytes_t key, int64_t idx, gs_rref out);
-
-/* Cookies (lazy-parsed from Cookie header) */
-bool     sagada_req_cookie_get(uint64_t req_h, sagada_bytes_t name, gs_rref out);
-
-/* Form (application/x-www-form-urlencoded, lazy-parsed) */
-bool     sagada_req_form_get(uint64_t req_h, sagada_bytes_t key, gs_rref out);
-
-/* Multipart (multipart/form-data, lazy-parsed) */
-int64_t  sagada_req_multipart_count(uint64_t req_h);
-bool     sagada_req_multipart_name(uint64_t req_h, int64_t idx, gs_rref out);
-bool     sagada_req_multipart_filename(uint64_t req_h, int64_t idx, gs_rref out);
-bool     sagada_req_multipart_content_type(uint64_t req_h, int64_t idx, gs_rref out);
-bool     sagada_req_multipart_data(uint64_t req_h, int64_t idx, gs_rref out);
-
 /* Per-request Extensions (middleware -> handler) */
 void     sagada_req_ext_set(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val);
 bool     sagada_req_ext_get(uint64_t req_h, sagada_bytes_t key, gs_rref out);
 void     sagada_req_ext_set_i64(uint64_t req_h, sagada_bytes_t key, int64_t val);
 bool     sagada_req_ext_get_i64(uint64_t req_h, sagada_bytes_t key, int64_t *val_out);
 
-/* URL / string / parsing helpers */
-void     sagada_url_decode(sagada_bytes_t in, bool plus_as_space, gs_rref out);
-void     sagada_url_encode(sagada_bytes_t in, gs_rref out);
-bool     sagada_parse_i64(sagada_bytes_t s, int64_t *out_val);
-bool     sagada_parse_f64(sagada_bytes_t s, double *out_val);
-void     sagada_status_reason(int64_t status, gs_rref out);
-int64_t  sagada_method_parse(sagada_bytes_t s);
-void     sagada_method_to_str(int64_t method, gs_rref out);
-bool     sagada_ascii_ieq(sagada_bytes_t a, sagada_bytes_t b);
-bool     sagada_ascii_istarts_with(sagada_bytes_t s, sagada_bytes_t prefix);
-void     sagada_base64_encode(sagada_bytes_t in, gs_rref out);
-bool     sagada_base64_decode(sagada_bytes_t in, gs_rref out);
-
-/* ==========================================================================
- * HTTP Response API (src/sagada_http.c)
- * ========================================================================== */
-
+/* Response Handle API */
 uint64_t sagada_resp_create(int64_t status);
 void     sagada_resp_destroy(uint64_t resp_h);
 void     sagada_resp_set_status(uint64_t resp_h, int64_t status);
@@ -232,9 +173,9 @@ void     sagada_resp_body(uint64_t resp_h, gs_rref out);
 void     sagada_resp_set_upgraded(uint64_t resp_h, bool upgraded);
 bool     sagada_resp_is_upgraded(uint64_t resp_h);
 void     sagada_resp_set_head_only(uint64_t resp_h, bool head_only);
+bool     sagada_resp_is_head_only(uint64_t resp_h);
 void     sagada_resp_set_close(uint64_t resp_h, bool close_conn);
 bool     sagada_resp_should_close(uint64_t resp_h);
-void     sagada_resp_serialize(uint64_t resp_h, bool keep_alive, gs_rref out);
 
 /* ==========================================================================
  * Radix-Tree Router & Layers API (src/sagada_router.c)
@@ -304,17 +245,9 @@ int64_t  sagada_router_layer_count(uint64_t router_h, int64_t route_id);
 int64_t  sagada_router_layer_kind(uint64_t router_h, int64_t route_id, int64_t idx);
 int64_t  sagada_router_layer_param_i64(uint64_t router_h, int64_t route_id, int64_t idx);
 uint64_t sagada_router_layer_param_u64(uint64_t router_h, int64_t route_id, int64_t idx);
-
-/* Execute built-in layer BEFORE phase (idx in [0..count-1]).
- * Returns 0 to continue, or a non-zero Response handle to short-circuit (e.g., CORS preflight, 429, 413). */
-uint64_t sagada_router_run_layer_before(uint64_t router_h, int64_t route_id, int64_t idx,
-                                        uint64_t req_h, uint64_t metrics_h);
-/* Execute built-in layer AFTER phase (idx in [count-1..0]). Mutates resp_h in place. */
-void     sagada_router_run_layer_after(uint64_t router_h, int64_t route_id, int64_t idx,
-                                       uint64_t req_h, uint64_t resp_h, int64_t elapsed_us);
-
-/* Format Allow header from method bitmask */
-void     sagada_format_allow_header(int64_t allow_mask, gs_rref out);
+bool     sagada_router_layer_param_bool(uint64_t router_h, int64_t route_id, int64_t idx);
+void     sagada_router_layer_param_str(uint64_t router_h, int64_t route_id, int64_t idx,
+                                       int64_t slot, gs_rref out);
 
 /* ==========================================================================
  * Thread-Safe StateStore, RateLimiter & ServerMetrics (src/sagada_state.c)
@@ -387,57 +320,38 @@ int64_t  sagada_metrics_rufh_resumed(uint64_t m_h);
 int64_t  sagada_metrics_latency_count(uint64_t m_h);
 int64_t  sagada_metrics_latency_sum_us(uint64_t m_h);
 int64_t  sagada_metrics_latency_bucket(uint64_t m_h, int64_t idx);
-void     sagada_metrics_render_prometheus(uint64_t m_h, gs_rref out);
 
 /* Monotonic clock & unique request id generator */
 int64_t  sagada_monotonic_ns(void);
 void     sagada_next_request_id(gs_rref out);
 
 /* ==========================================================================
- * WebSocket RFC 6455 Codec (src/sagada_ws.c)
+ * Generic Cross-Yield Byte-Buffer & Scalar Bag (src/sagada_state.c)
  * ========================================================================== */
 
-void     sagada_ws_accept_key(sagada_bytes_t client_key, gs_rref out);
-
-uint64_t sagada_ws_decoder_create(int64_t max_message_bytes);
-void     sagada_ws_decoder_destroy(uint64_t dec_h);
-/* Feed raw bytes into decoder. */
-void     sagada_ws_decoder_feed(uint64_t dec_h, sagada_bytes_t data);
-/* Try to pop next complete message (reassembling fragmented frames).
- * Returns SAGADA_WS_INCOMPLETE (0) if more bytes needed,
- * SAGADA_WS_TEXT/BINARY/CLOSE/PING/PONG on message, or SAGADA_WS_ERROR (-1).
- * Appends payload into payload_out; for CLOSE frames sets *close_code_out. */
-int64_t  sagada_ws_decoder_next(uint64_t dec_h, gs_rref payload_out, int64_t *close_code_out);
-int64_t  sagada_ws_decoder_poll(uint64_t dec_h, int64_t *close_code_out, int64_t *len_out);
-void     sagada_ws_decoder_payload(uint64_t dec_h, gs_rref out);
-
-/* Encode a single WebSocket frame (masked=false for server->client, masked=true for client->server). */
-void     sagada_ws_encode_frame(int64_t opcode, sagada_bytes_t payload, bool fin, bool masked,
-                                uint32_t mask_key, gs_rref out);
-void     sagada_ws_encode_close(int64_t code, sagada_bytes_t reason, bool masked,
-                                uint32_t mask_key, gs_rref out);
+uint64_t sagada_bufbag_create(int64_t num_bufs, int64_t num_ints);
+void     sagada_bufbag_destroy(uint64_t bag_h);
+void     sagada_bufbag_clear(uint64_t bag_h, int64_t idx);
+int64_t  sagada_bufbag_len(uint64_t bag_h, int64_t idx);
+void     sagada_bufbag_append(uint64_t bag_h, int64_t idx, sagada_bytes_t data);
+void     sagada_bufbag_set(uint64_t bag_h, int64_t idx, sagada_bytes_t data);
+void     sagada_bufbag_consume(uint64_t bag_h, int64_t idx, int64_t n);
+void     sagada_bufbag_read(uint64_t bag_h, int64_t idx, gs_rref out);
+int64_t  sagada_bufbag_get_i64(uint64_t bag_h, int64_t idx);
+void     sagada_bufbag_set_i64(uint64_t bag_h, int64_t idx, int64_t val);
 
 
 /* ==========================================================================
- * Crypto, Signed & Encrypted Cookie Jar & Compression (src/sagada_crypto_gzip.c)
+ * Thin OpenSSL EVP Crypto & CSPRNG Shim (src/sagada_crypto_gzip.c)
  * ========================================================================== */
 
+void     sagada_random_bytes(int64_t n, gs_rref out);
 void     sagada_sha256(sagada_bytes_t data, gs_rref out);
 void     sagada_hmac_sha256(sagada_bytes_t key, sagada_bytes_t data, gs_rref out);
-
-void     sagada_cookie_sign(sagada_bytes_t key, sagada_bytes_t name,
-                            sagada_bytes_t value, gs_rref out);
-bool     sagada_cookie_verify(sagada_bytes_t key, sagada_bytes_t name,
-                              sagada_bytes_t signed_val, gs_rref out);
-void     sagada_cookie_encrypt(sagada_bytes_t key, sagada_bytes_t name,
-                               sagada_bytes_t plaintext, gs_rref out);
-bool     sagada_cookie_decrypt(sagada_bytes_t key, sagada_bytes_t name,
-                               sagada_bytes_t sealed, gs_rref out);
-
-void     sagada_deflate_compress(sagada_bytes_t in, gs_rref out);
-bool     sagada_deflate_decompress(sagada_bytes_t in, int64_t max_out, gs_rref out);
-void     sagada_gzip_compress(sagada_bytes_t in, gs_rref out);
-bool     sagada_gzip_decompress(sagada_bytes_t in, int64_t max_out, gs_rref out);
+bool     sagada_aead_seal(sagada_bytes_t key32, sagada_bytes_t nonce12,
+                          sagada_bytes_t aad, sagada_bytes_t plaintext, gs_rref out);
+bool     sagada_aead_open(sagada_bytes_t key32, sagada_bytes_t nonce12,
+                          sagada_bytes_t aad, sagada_bytes_t ct_and_tag, gs_rref out);
 
 /* ==========================================================================
  * RUFH Resumable Uploads Store (src/sagada_rufh.c)
@@ -633,26 +547,15 @@ uint64_t sagada_h3_server_h3_at(uint64_t srv_h, int64_t idx);
 uint64_t sagada_h3_server_quic_at(uint64_t srv_h, int64_t idx);
 
 /* ==========================================================================
- * Production Observability: W3C Trace Context & Structured JSON Logs (sagada_obs.c)
+ * Production Observability Primitives (src/sagada_obs.c)
  * ========================================================================== */
 
 int64_t  sagada_unix_time_ms(void);
-bool     sagada_w3c_parse_traceparent(sagada_bytes_t hdr,
-                                      gs_rref trace_id_out,
-                                      gs_rref parent_id_out,
-                                      gs_rref flags_out);
-void     sagada_w3c_generate_traceparent(gs_rref out);
-bool     sagada_w3c_format_traceparent(sagada_bytes_t trace_id,
-                                       sagada_bytes_t span_id,
-                                       sagada_bytes_t flags,
-                                       gs_rref out);
-void     sagada_w3c_tracestate_upsert(sagada_bytes_t existing,
-                                      sagada_bytes_t vendor_key,
-                                      sagada_bytes_t vendor_val,
-                                      gs_rref out);
+void     sagada_stderr_writeln(sagada_bytes_t line);
 
 uint64_t sagada_log_sink_create(int64_t max_entries);
 void     sagada_log_sink_destroy(uint64_t sink_h);
+void     sagada_log_sink_push(uint64_t sink_h, sagada_bytes_t data);
 int64_t  sagada_log_sink_count(uint64_t sink_h);
 bool     sagada_log_sink_get(uint64_t sink_h, int64_t idx, gs_rref out);
 void     sagada_log_sink_clear(uint64_t sink_h);
