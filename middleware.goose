@@ -258,7 +258,7 @@ fn mw_swap_param_overflow_413(res_in: Response) -> Response {
     return r;
 }
 
-fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
+fn run_layers_before<M>(ctx: Context, route_id: i64, matched: bool) -> Response, i64 {
     let rh = ctx.router.handle;
     let count = sagada_router_layer_count(rh, route_id);
     var p_i64: i64 = 0;
@@ -275,11 +275,18 @@ fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
         s4.resize(0);
         let kind = sagada_router_layer_snapshot(rh, route_id, i, p_i64, p_u64, p_bool, s1, s2, s3, s4);
         if kind == LAYER_CUSTOM {
+            // Enforce parameter caps BEFORE custom MW_BEFORE middleware runs so auth/CSRF
+            // middleware never executes side effects against empty parameters on overflow.
+            // (Built-in CORS, rate-limit, body-limit, request-id, and trace layers registered
+            // ahead of custom middleware still run first.)
+            if !sagada_req_check_param_limits(ctx.req.handle) {
+                return payload_too_large("Too many request parameters"), i;
+            }
             let res = M(ctx, p_i64, MW_BEFORE, mw_continue());
             if res.handle != 0 {
                 return res, i;
             }
-            // If custom MW_BEFORE triggered parameter overflow, fail closed immediately before next layer/handler.
+            // If custom MW_BEFORE triggered parameter overflow, fail closed immediately.
             if sagada_req_any_cache_overflow(ctx.req.handle) {
                 return payload_too_large("Too many request parameters"), i;
             }
@@ -290,9 +297,10 @@ fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
             }
         }
     }
-    // Enforce query/form/multipart parameter caps on matched routes (route_id > 0) AFTER
-    // auth/rate-limit/body-limit middleware and BEFORE the route handler runs.
-    if route_id > 0 && !sagada_req_check_param_limits(ctx.req.handle) {
+    // Enforce parameter caps on all matched requests (including fallback() and
+    // method_not_allowed() handlers, which match with route_id == 0) before the handler runs.
+    // Unmatched 404/405 responses without custom middleware skip the body scan completely.
+    if matched && !sagada_req_check_param_limits(ctx.req.handle) {
         return payload_too_large("Too many request parameters"), count;
     }
     return mw_continue(), count;
@@ -368,8 +376,9 @@ fn dispatch_sync<H, M>(ctx_in: Context) -> Response {
 
     // Run global layers (route_id=0) even on 404/405 so CORS preflight OPTIONS,
     // RequestId, SetHeader, RateLimit, and Trace wrap the entire Router!
-    let eff_rid = if mrc == MATCH_OK { rid } else { 0 };
-    let short_res, entered = run_layers_before(ctx, eff_rid, M);
+    let matched = (mrc == MATCH_OK);
+    let eff_rid = if matched { rid } else { 0 };
+    let short_res, entered = run_layers_before(ctx, eff_rid, matched, M);
 
     var res = short_res;
     if res.handle == 0 {

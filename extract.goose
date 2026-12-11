@@ -411,6 +411,8 @@ fn json_rejection(code: i64, detail: const u8[:]) -> Response {
     return error_json(code, detail);
 }
 
+// Extract a form field from an `application/x-www-form-urlencoded` request body.
+// Requests without that media type return ("", false) without parsing the body.
 fn form_param(ctx: Context, key: const u8[:]) -> u8[>..], bool {
     var out: u8[>..] = [];
     let ok = sagada_req_form_get(ctx.req.handle, key, out);

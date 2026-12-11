@@ -588,7 +588,7 @@ fn step_http_task<H, M>(frame: HttpTask&, ev: baguio::Event) -> baguio::PollStep
                 }
                 if c.phase == CONN_DISPATCH {
                     let ctx = conn_make_context(c);
-                    let short_res, entered = run_layers_before(ctx, c.eff_route_id, M);
+                    let short_res, entered = run_layers_before(ctx, c.eff_route_id, c.match_rc == MATCH_OK, M);
                     var res = short_res;
                     if res.handle == 0 {
                         if c.match_rc == MATCH_OK {
@@ -747,7 +747,7 @@ fn step_async_http_task<C, Mk, M>(frame: AsyncHttpTask<C>&, ev: baguio::Event) -
                 }
                 if c.phase == CONN_DISPATCH {
                     let ctx = conn_make_context(c);
-                    let short_res, entered = run_layers_before(ctx, c.eff_route_id, M);
+                    let short_res, entered = run_layers_before(ctx, c.eff_route_id, c.match_rc == MATCH_OK, M);
                     c.entered_layers = entered;
                     if short_res.handle != 0 {
                         conn_release_sem(c);

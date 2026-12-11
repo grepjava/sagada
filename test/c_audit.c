@@ -1101,16 +1101,26 @@ int main(void) {
             assert(sagada_req_multipart_boundary(rmp, &bnd));
             assert(bnd.len == 70 && bnd.data[69] == 'X');
 
-            /* Linear-time KMP check: 16 MiB body of '-' with 70-byte boundary "---...---X" */
+            /* Linear-time KMP check on 16 MiB of '-': compare 1-byte "X" vs 70-byte "---...---X".
+             * Quadratic search takes ~24x longer on the 70-byte boundary; KMP is ~1x. */
             size_t dash_len = 16 * 1024 * 1024;
             uint8_t *dashes = (uint8_t *)malloc(dash_len);
             assert(dashes != NULL);
             memset(dashes, '-', dash_len);
+            uint64_t rshort = sagada_req_create();
+            sagada_req_add_header(rshort, sb("Content-Type"), sb("multipart/form-data; boundary=X"));
+            assert(sagada_req_append_body(rshort, (sagada_bytes_t){dashes, (int64_t)dash_len}, (int64_t)dash_len) == (int64_t)dash_len);
             assert(sagada_req_append_body(rmp, (sagada_bytes_t){dashes, (int64_t)dash_len}, (int64_t)dash_len) == (int64_t)dash_len);
             int64_t t0 = sagada_monotonic_ns();
+            assert(sagada_req_check_param_limits(rshort));
+            int64_t dt_short_ns = sagada_monotonic_ns() - t0;
+            int64_t t1 = sagada_monotonic_ns();
             assert(sagada_req_check_param_limits(rmp));
-            int64_t dt_ms = (sagada_monotonic_ns() - t0) / 1000000;
-            assert(dt_ms < 2000);
+            int64_t dt_long_ns = sagada_monotonic_ns() - t1;
+            /* Verify linear scaling (ratio < 4x) and absolute bound (< 500 ms) */
+            assert(dt_long_ns < 500LL * 1000000LL);
+            assert(dt_long_ns < dt_short_ns * 4 + 50LL * 1000000LL);
+            sagada_req_destroy(rshort);
             free(dashes);
             ab_free(&bnd);
             sagada_req_destroy(rmp);

@@ -90,6 +90,7 @@ typedef struct {
     bool             mp_parsed;
     bool             mp_overflow;
     sg_mp_cache_t    mp_cache;
+    bool             param_limits_checked;
 
     /* Cross-yield incremental HTTP/1.1 head & chunked buffers */
     sg_buf_t         head_acc;
@@ -187,8 +188,9 @@ static void sg_req_split_target(sg_request_t *r, const uint8_t *target, int64_t 
         sg_buf_set(&r->path, target, len);
         sg_buf_clear(&r->raw_query);
     }
-    r->query_parsed   = false;
-    r->query_overflow = false;
+    r->query_parsed         = false;
+    r->query_overflow       = false;
+    r->param_limits_checked = false;
     sg_kv_cache_clear(&r->query_cache);
 }
 
@@ -229,8 +231,9 @@ void sagada_req_reset(uint64_t req_h) {
     r->form_parsed    = false;
     r->form_overflow  = false;
     sg_kv_cache_clear(&r->form_cache);
-    r->mp_parsed      = false;
-    r->mp_overflow    = false;
+    r->mp_parsed            = false;
+    r->mp_overflow          = false;
+    r->param_limits_checked = false;
     sg_mp_cache_clear(&r->mp_cache);
     sg_buf_clear(&r->head_acc);
     r->chk_state = 0;
@@ -308,6 +311,7 @@ void sagada_req_add_header(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t va
         r->mp_overflow = false;
         sg_mp_cache_clear(&r->mp_cache);
     }
+    r->param_limits_checked = false;
 }
 
 int64_t sagada_req_append_body(uint64_t req_h, sagada_bytes_t data, int64_t max_body_bytes) {
@@ -329,6 +333,7 @@ int64_t sagada_req_append_body(uint64_t req_h, sagada_bytes_t data, int64_t max_
             r->mp_overflow = false;
             sg_mp_cache_clear(&r->mp_cache);
         }
+        r->param_limits_checked = false;
     }
     return r->body.len;
 }
@@ -806,6 +811,7 @@ bool sagada_req_check_param_limits(uint64_t req_h) {
     if (!req_h) return true;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     if (r->query_overflow || r->form_overflow || r->mp_overflow) return false;
+    if (r->param_limits_checked) return true;
 
     if (!r->query_parsed && r->raw_query.len >= (SAGADA_MAX_CACHE_ENTRIES * 2 + 1)) {
         if (sg_kv_exceeds_cap(r->raw_query.data, r->raw_query.len)) {
@@ -838,6 +844,7 @@ bool sagada_req_check_param_limits(uint64_t req_h) {
             }
         }
     }
+    r->param_limits_checked = true;
     return true;
 }
 

@@ -9,11 +9,14 @@ const R_OVF_QUERY: i64    = 2;
 const R_OVF_MP: i64       = 3;
 const R_OVF_AUTH_MP: i64  = 4;
 const R_OVF_RAW: i64      = 5;
+const R_OVF_FALLBACK: i64 = 6;
+const R_OVF_MNA: i64      = 7;
 const MW_OVF_AUTH: i64    = 10;
 const MW_OVF_AFTER: i64   = 11;
 
 fn ovf_mw(ctx: sagada::Context, mw_id: i64, phase: i64, res: sagada::Response) -> sagada::Response {
     if mw_id == MW_OVF_AUTH && phase == sagada::MW_BEFORE {
+        let _ = sagada::state_incr(ctx.state, "mw_ran", 1);
         let tok, ok = sagada::bearer_token(ctx);
         if !ok || tok[..] != "ok" {
             return sagada::unauthorized("need auth");
@@ -48,6 +51,16 @@ fn ovf_dispatch(ctx: sagada::Context) -> sagada::Response {
             let _, fok = sagada::form_param(ctx, "late");
             assert(!fok);
             return sagada::text(str("raw:", sagada::body_len(ctx)));
+        },
+        R_OVF_FALLBACK => {
+            let _ = sagada::state_incr(ctx.state, "fb_ran", 1);
+            let _, _ = sagada::form_param(ctx, "late");
+            return sagada::not_found("custom fallback");
+        },
+        R_OVF_MNA => {
+            let _ = sagada::state_incr(ctx.state, "mna_ran", 1);
+            let _, _ = sagada::form_param(ctx, "late");
+            return sagada::text(sagada::STATUS_METHOD_NOT_ALLOWED, "custom 405");
         },
         _ => sagada::not_found("nope"),
     }
@@ -454,9 +467,13 @@ fn main() {
         sagada::request_destroy(req_f);
 
         // Through full HTTP router dispatch: >65,536 query/form/multipart entries are rejected
-        // with HTTP 413 on matched routes AFTER auth middleware and BEFORE the handler runs!
+        // with HTTP 413 BEFORE custom MW_BEFORE middleware and BEFORE any matched handler
+        // (including fallback() and method_not_allowed()) runs!
         let ovf_st = sagada::state_new();
         sagada::state_set_i64(ovf_st, "handler_ran", 0);
+        sagada::state_set_i64(ovf_st, "mw_ran", 0);
+        sagada::state_set_i64(ovf_st, "fb_ran", 0);
+        sagada::state_set_i64(ovf_st, "mna_ran", 0);
         let app_ovf = sagada::router_new();
         sagada::with_state(app_ovf, ovf_st);
         let _ = sagada::post(app_ovf, "/form", R_OVF_FORM);
@@ -520,15 +537,28 @@ fn main() {
         sagada::request_destroy(req_mp_ovf);
         sagada::response_destroy(r_ovf_mp);
 
-        // 12d. Auth middleware runs BEFORE multipart/form pre-scan -> unauthenticated request gets 401
+        // 12d. Custom MW_BEFORE middleware (auth/CSRF) does NOT run against empty parameters on
+        //      an overflowing request: rejected with 413 before MW_BEFORE executes!
         let req_auth_mp = sagada::test_req_new(sagada::METHOD_POST, "/auth_mp", big_mp[..]);
         sagada::test_req_header(req_auth_mp, "Content-Type", "multipart/form-data; boundary=B");
-        let r_401 = sagada::oneshot_req(app_ovf, req_auth_mp, ovf_dispatch, ovf_mw);
-        assert(sagada::resp_status(r_401) == 401);
+        let r_auth_ovf = sagada::oneshot_req(app_ovf, req_auth_mp, ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_auth_ovf) == 413);
         sagada::request_destroy(req_auth_mp);
-        sagada::response_destroy(r_401);
+        sagada::response_destroy(r_auth_ovf);
+        let mw_ran_ovf, mw_ok0 = sagada::state_get_i64(ovf_st, "mw_ran");
+        assert(mw_ok0 && mw_ran_ovf == 0);
 
-        // 12e. Unmatched routes return 404 (not 413) even with >65,536 form/multipart entries
+        // Normal (non-overflowing) unauthenticated request still runs auth middleware -> 401
+        let req_auth_ok = sagada::test_req_new(sagada::METHOD_POST, "/auth_mp", "--B\n\nbody\n--B--\n");
+        sagada::test_req_header(req_auth_ok, "Content-Type", "multipart/form-data; boundary=B");
+        let r_401 = sagada::oneshot_req(app_ovf, req_auth_ok, ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_401) == 401);
+        sagada::request_destroy(req_auth_ok);
+        sagada::response_destroy(r_401);
+        let mw_ran_ok, mw_ok1 = sagada::state_get_i64(ovf_st, "mw_ran");
+        assert(mw_ok1 && mw_ran_ok == 1);
+
+        // 12e. Unmatched routes (without fallback/MNA handlers) return 404/405 without scanning
         let req_404 = sagada::test_req_new(sagada::METHOD_POST, "/does-not-exist", big_form[..]);
         sagada::test_req_header(req_404, "Content-Type", "application/x-www-form-urlencoded");
         let r_404 = sagada::oneshot_req(app_ovf, req_404, ovf_dispatch, ovf_mw);
@@ -536,9 +566,42 @@ fn main() {
         sagada::request_destroy(req_404);
         sagada::response_destroy(r_404);
 
-        // Verify NONE of the overflowed / unauthorized / unmatched requests above ever ran the handler!
+        let req_405 = sagada::test_req_new(sagada::METHOD_DELETE, "/form", big_form[..]);
+        sagada::test_req_header(req_405, "Content-Type", "application/x-www-form-urlencoded");
+        let r_405 = sagada::oneshot_req(app_ovf, req_405, ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_405) == 405);
+        sagada::request_destroy(req_405);
+        sagada::response_destroy(r_405);
+
+        // 12e2. Custom fallback() and method_not_allowed() handlers (which match with route_id == 0)
+        //       ARE protected by the pre-handler cap check -> 413 before handler executes!
+        let app_fb = sagada::router_new();
+        sagada::with_state(app_fb, ovf_st);
+        let _ = sagada::post(app_fb, "/only_post", R_OVF_FORM);
+        sagada::fallback(app_fb, R_OVF_FALLBACK);
+        sagada::method_not_allowed(app_fb, R_OVF_MNA);
+        let req_fb_ovf = sagada::test_req_new(sagada::METHOD_POST, "/unknown", big_form[..]);
+        sagada::test_req_header(req_fb_ovf, "Content-Type", "application/x-www-form-urlencoded");
+        let r_fb_ovf = sagada::oneshot_req(app_fb, req_fb_ovf, ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_fb_ovf) == 413);
+        sagada::request_destroy(req_fb_ovf);
+        sagada::response_destroy(r_fb_ovf);
+
+        let req_mna_ovf = sagada::test_req_new(sagada::METHOD_PUT, "/only_post", big_form[..]);
+        sagada::test_req_header(req_mna_ovf, "Content-Type", "application/x-www-form-urlencoded");
+        let r_mna_ovf = sagada::oneshot_req(app_fb, req_mna_ovf, ovf_dispatch, ovf_mw);
+        assert(sagada::resp_status(r_mna_ovf) == 413);
+        sagada::request_destroy(req_mna_ovf);
+        sagada::response_destroy(r_mna_ovf);
+        sagada::router_destroy(app_fb);
+
+        // Verify NONE of the overflowed / unauthorized / unmatched / fallback / MNA requests ran any handler!
         let h_ran, h_ok = sagada::state_get_i64(ovf_st, "handler_ran");
         assert(h_ok && h_ran == 0);
+        let fb_ran, fb_ok = sagada::state_get_i64(ovf_st, "fb_ran");
+        assert(fb_ok && fb_ran == 0);
+        let mna_ran, mna_ok = sagada::state_get_i64(ovf_st, "mna_ran");
+        assert(mna_ok && mna_ran == 0);
 
         // 12f. Non-form / raw bodies (missing Content-Type, text/plain, application/json) are NOT
         //      false-rejected as 413 AND form_param refuses to parse them (zero bypass!).
