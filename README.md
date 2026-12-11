@@ -1,6 +1,6 @@
 # sagada
 
-An Axum-inspired ergonomic async web framework for [The Goose Programming Language](https://github.com/aardappel/goose), built on top of [`baguio`](../baguio) as its Tokio-style work-stealing async runtime.
+An Axum-inspired ergonomic async web framework for [The Goose Programming Language](https://github.com/aardappel/goose), built on top of [`baguio`](https://github.com/grepjava/baguio) as its Tokio-style work-stealing async runtime.
 
 `sagada` pairs a zero-warning C11 HTTP/1.1, HTTP/2 (RFC 9113 + HPACK), HTTP/3 (RFC 9114 + QUIC v1 RFC 9000/9001/9002 + QPACK RFC 9204 + RFC 9221/9297 Datagrams), WebTransport over HTTP/3, TLS 1.3 (ALPN/SNI memory BIOs), radix-tree routing, state, crypto/GZIP, RFC 6455 WebSocket, and RUFH resumable-upload engine (compiled automatically via Goose's package build sidecar [`sagada.build`](sagada.build)) with idiomatic Goose APIs for per-handler route enums, typed path/query/form/JSON extractors with short-circuiting rejections, extensible `IntoResponse` and chainable response builders, Tower-HTTP & enum middleware layers, typed shared state/extensions, unified multi-transport servers (`bind_tcp`/`bind_unix`/`bind_h2c`/`bind_tls`/`bind_h3`), async `coro fn` handlers, chunked streaming, RUFH resumable uploads, compression, signed/encrypted cookies, WebSockets, SSE, static file serving, and in-memory testing.
 
