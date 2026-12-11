@@ -726,6 +726,32 @@ void sagada_router_layer_param_str(uint64_t router_h, int64_t route_id, int64_t 
     sg_rwlock_rdunlock(&rt->lock);
 }
 
+int64_t sagada_router_layer_snapshot(uint64_t router_h, int64_t route_id, int64_t idx,
+                                     int64_t *i64_out, uint64_t *u64_out, bool *bool_out,
+                                     gs_rref s1_out, gs_rref s2_out,
+                                     gs_rref s3_out, gs_rref s4_out) {
+    if (i64_out)  *i64_out  = 0;
+    if (u64_out)  *u64_out  = 0;
+    if (bool_out) *bool_out = false;
+    if (!router_h) return 0;
+    sg_router_t *rt = (sg_router_t *)(uintptr_t)router_h;
+    sg_rwlock_rdlock(&rt->lock);
+    const sg_layer_t *l = sg_resolve_layer_unlocked(rt, route_id, idx);
+    int64_t kind = 0;
+    if (l) {
+        kind = l->kind;
+        if (i64_out)  *i64_out  = l->i64_param;
+        if (u64_out)  *u64_out  = l->u64_param;
+        if (bool_out) *bool_out = l->bool_param;
+        if (l->s1.len > 0) sg_rref_append(s1_out, l->s1.data, l->s1.len);
+        if (l->s2.len > 0) sg_rref_append(s2_out, l->s2.data, l->s2.len);
+        if (l->s3.len > 0) sg_rref_append(s3_out, l->s3.data, l->s3.len);
+        if (l->s4.len > 0) sg_rref_append(s4_out, l->s4.data, l->s4.len);
+    }
+    sg_rwlock_rdunlock(&rt->lock);
+    return kind;
+}
+
 /* ==========================================================================
  * Radix-Tree Matching (with Backtracking & Priority: Static > Param > Wild)
  * ========================================================================== */

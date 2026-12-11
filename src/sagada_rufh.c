@@ -48,15 +48,16 @@ typedef struct {
     int64_t            cap;
 } sg_rufh_store_t;
 
-static void sg_rufh_gen_id(char out[33]) {
+static bool sg_rufh_gen_id(char out[33]) {
     static const char hex[] = "0123456789abcdef";
     uint8_t raw[16];
-    sg_random_bytes(raw, sizeof(raw));
+    if (!sg_random_bytes(raw, sizeof(raw))) return false;
     for (int i = 0; i < 16; i++) {
         out[i * 2]     = hex[(raw[i] >> 4) & 0x0f];
         out[i * 2 + 1] = hex[raw[i] & 0x0f];
     }
     out[32] = '\0';
+    return true;
 }
 
 static bool sg_rufh_is_expired(const sg_rufh_store_t *st, const sg_rufh_session_t *s, int64_t now_ns) {
@@ -204,7 +205,10 @@ int64_t sagada_rufh_create(uint64_t store_h, int64_t declared_len,
 
     sg_rufh_session_t *s = &st->items[st->len];
     memset(s, 0, sizeof(*s));
-    sg_rufh_gen_id(s->id);
+    if (!sg_rufh_gen_id(s->id)) {
+        sg_mutex_unlock(&st->lock);
+        return 500;
+    }
     sg_buf_init(&s->content_type);
     sg_buf_init(&s->data);
     sg_buf_init(&s->part_path);

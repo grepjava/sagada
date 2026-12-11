@@ -9,6 +9,9 @@ import .state;
 import .json_codec;
 import .response;
 
+// Default maximum JSON request body size enforced by `extract_json*` (2 MiB, matching Axum).
+const JSON_DEFAULT_BODY_LIMIT: i64 = 2 * 1024 * 1024;
+
 // ============================================================================
 // Request Metadata Extractors
 // ============================================================================
@@ -212,28 +215,64 @@ fn body_text(ctx: Context) -> u8[>..] {
     return body_bytes(ctx);
 }
 
+fn json_is_tchar(c: u8) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+        return true;
+    }
+    return c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\''
+        || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_'
+        || c == '`' || c == '|' || c == '~';
+}
+
+// Strict RFC 9110 / Axum JSON media-type check: strips `;...` parameters first,
+// then accepts only `application/json` or `application/<subtype>+json` with
+// valid RFC 9110 token characters and a non-empty subtype prefix before `+json`.
 fn json_has_content_type(ctx: Context) -> bool {
     let ct, has_ct = content_type(ctx);
     if !has_ct { return false; }
-    if sagada_ascii_istarts_with(ct[..], "application/json") { return true; }
-    if ct.len >= 5 {
-        for i in 0..ct.len - 4 {
-            if ct[i] == '+' && sagada_ascii_istarts_with(ct[i..], "+json") {
-                return true;
-            }
+    var end = ct.len;
+    for i in ct.len {
+        if ct[i] == ';' {
+            end = i;
+            break;
         }
     }
-    return false;
+    var start: i64 = 0;
+    while start < end && (ct[start] == ' ' || ct[start] == '\t') { start++; }
+    while end > start && (ct[end - 1] == ' ' || ct[end - 1] == '\t') { end--; }
+    if end <= start { return false; }
+    let media = ct[start..end];
+    if sagada_ascii_ieq(media, "application/json") { return true; }
+    var slash: i64 = -1;
+    for i in media.len {
+        if media[i] == '/' {
+            if slash >= 0 { return false; }
+            slash = i;
+        }
+    }
+    if slash <= 0 || slash + 1 >= media.len { return false; }
+    if !sagada_ascii_ieq(media[0..slash], "application") { return false; }
+    let subtype = media[slash + 1..];
+    // Must be `<non-empty>+json` with valid token characters throughout.
+    if subtype.len <= 5 { return false; }
+    for i in subtype.len {
+        if !json_is_tchar(subtype[i]) { return false; }
+    }
+    return sagada_ascii_ieq(subtype[subtype.len - 5..], "+json");
 }
 
 // Extract and validate a JSON request body (exact Axum Json<T> rejection codes):
-//   - Missing or non-JSON Content-Type -> STATUS_UNSUPPORTED_MEDIA_TYPE (415)
-//   - Empty or syntactically invalid JSON -> STATUS_BAD_REQUEST (400)
-//   - Valid JSON -> STATUS_OK (200) + raw JSON body bytes ready for `json::parse` or `json::reader`
-fn extract_json_body(ctx: Context) -> u8[>..], i64 {
+//   - Missing or non-JSON Content-Type   -> STATUS_UNSUPPORTED_MEDIA_TYPE (415)
+//   - Body exceeds `max_body_bytes` (>0) -> STATUS_PAYLOAD_TOO_LARGE (413)
+//   - Empty or syntactically invalid     -> STATUS_BAD_REQUEST (400)
+//   - Valid JSON                         -> STATUS_OK (200) + raw JSON body bytes
+fn extract_json_body(ctx: Context, max_body_bytes: i64) -> u8[>..], i64 {
     var out: u8[>..] = [];
     if !json_has_content_type(ctx) {
         return out, STATUS_UNSUPPORTED_MEDIA_TYPE;
+    }
+    if max_body_bytes > 0 && sagada_req_body_len(ctx.req.handle) > max_body_bytes {
+        return out, STATUS_PAYLOAD_TOO_LARGE;
     }
     sagada_req_body(ctx.req.handle, out);
     if out.len == 0 {
@@ -248,17 +287,26 @@ fn extract_json_body(ctx: Context) -> u8[>..], i64 {
     return out, STATUS_OK;
 }
 
+fn extract_json_body(ctx: Context) -> u8[>..], i64 {
+    return extract_json_body(ctx, JSON_DEFAULT_BODY_LIMIT);
+}
+
 // Typed JSON extractor (Axum `Json<T>` equivalent):
 //   - Missing or non-JSON Content-Type   -> STATUS_UNSUPPORTED_MEDIA_TYPE (415)
+//   - Body exceeds `max_body_bytes` (>0) -> STATUS_PAYLOAD_TOO_LARGE (413)
 //   - Empty or syntactically invalid JSON -> STATUS_BAD_REQUEST (400)
 //   - Schema/type/range/missing field     -> STATUS_UNPROCESSABLE_ENTITY (422)
 //     with dotted path error written into `err_out` (e.g. `user.address.zip: missing required field`)
 //   - Success                             -> STATUS_OK (200)
-fn extract_json<T>(ctx: Context, out: T&, err_out: u8[>..]&) -> i64 {
+fn extract_json<T>(ctx: Context, max_body_bytes: i64, out: T&, err_out: u8[>..]&) -> i64 {
     err_out.clear();
     if !json_has_content_type(ctx) {
         err_out.append("Expected request with `Content-Type: application/json`");
         return STATUS_UNSUPPORTED_MEDIA_TYPE;
+    }
+    if max_body_bytes > 0 && sagada_req_body_len(ctx.req.handle) > max_body_bytes {
+        err_out.append("Request body exceeds maximum allowed size");
+        return STATUS_PAYLOAD_TOO_LARGE;
     }
     var body: u8[>..] = [];
     sagada_req_body(ctx.req.handle, body);
@@ -278,12 +326,20 @@ fn extract_json<T>(ctx: Context, out: T&, err_out: u8[>..]&) -> i64 {
     return STATUS_OK;
 }
 
+fn extract_json<T>(ctx: Context, out: T&, err_out: u8[>..]&) -> i64 {
+    return extract_json(ctx, JSON_DEFAULT_BODY_LIMIT, out, err_out);
+}
+
 // Typed JSON extractor for top-level externally tagged enums.
-fn extract_json_enum<E>(ctx: Context, out: E&, err_out: u8[>..]&) -> i64 {
+fn extract_json_enum<E>(ctx: Context, max_body_bytes: i64, out: E&, err_out: u8[>..]&) -> i64 {
     err_out.clear();
     if !json_has_content_type(ctx) {
         err_out.append("Expected request with `Content-Type: application/json`");
         return STATUS_UNSUPPORTED_MEDIA_TYPE;
+    }
+    if max_body_bytes > 0 && sagada_req_body_len(ctx.req.handle) > max_body_bytes {
+        err_out.append("Request body exceeds maximum allowed size");
+        return STATUS_PAYLOAD_TOO_LARGE;
     }
     var body: u8[>..] = [];
     sagada_req_body(ctx.req.handle, body);
@@ -303,11 +359,19 @@ fn extract_json_enum<E>(ctx: Context, out: E&, err_out: u8[>..]&) -> i64 {
     return STATUS_OK;
 }
 
+fn extract_json_enum<E>(ctx: Context, out: E&, err_out: u8[>..]&) -> i64 {
+    return extract_json_enum(ctx, JSON_DEFAULT_BODY_LIMIT, out, err_out);
+}
+
 // Convert a failed JSON extraction status code into a structured Axum-like rejection Response.
 fn json_rejection(code: i64) -> Response {
     if code == STATUS_UNSUPPORTED_MEDIA_TYPE {
         return error_json(STATUS_UNSUPPORTED_MEDIA_TYPE,
                           "Expected request with `Content-Type: application/json`");
+    }
+    if code == STATUS_PAYLOAD_TOO_LARGE {
+        return error_json(STATUS_PAYLOAD_TOO_LARGE,
+                          "Request body exceeds maximum allowed size");
     }
     if code == STATUS_UNPROCESSABLE_ENTITY {
         return error_json(STATUS_UNPROCESSABLE_ENTITY,

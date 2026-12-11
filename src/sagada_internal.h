@@ -291,7 +291,7 @@ void sg_resp_get_body_raw(uint64_t resp_h, const uint8_t **data_out, int64_t *le
 bool sg_resp_get_header_at_raw(uint64_t resp_h, int64_t idx,
                                const uint8_t **k_out, int64_t *klen_out,
                                const uint8_t **v_out, int64_t *vlen_out);
-void sg_random_bytes(uint8_t *out, size_t n);
+bool sg_random_bytes(uint8_t *out, size_t n);
 
 /* Shared internal bridges for QUIC / HTTP/3 / QPACK */
 void   *sg_tls_ctx_new_ssl(uint64_t ctx_h);

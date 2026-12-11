@@ -4,8 +4,8 @@
  *   - RFC 2104 HMAC-SHA256 (`sagada_hmac_sha256`) via `HMAC`
  *   - RFC 8439 ChaCha20-Poly1305 AEAD (`sagada_aead_seal` / `sagada_aead_open`)
  *
- * Cookie wire formats (Base64URL) live in cookies.goose; RFC 1951/1952
- * Deflate & GZIP live in compression.goose.
+ * Cookie wire formats (Base64URL) live in cookies.goose; RFC 1951/1950/1952
+ * Deflate, Zlib & GZIP live in compression.goose.
  */
 
 #include "sagada_internal.h"
@@ -14,33 +14,21 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
-static atomic_uint_fast64_t g_nonce_fallback = 0x9e3779b97f4a7c15ULL;
-
-void sg_random_bytes(uint8_t *out, size_t n) {
-    if (!out || n == 0) return;
-    if (n <= (size_t)INT32_MAX && RAND_bytes(out, (int)n) == 1) {
-        return;
-    }
-    /* Fallback: splitmix64 seeded with monotonic clock + atomic counter */
-    uint64_t s = (uint64_t)sagada_monotonic_ns() ^
-                 atomic_fetch_add_explicit(&g_nonce_fallback, 1, memory_order_relaxed);
-    for (size_t i = 0; i < n; i++) {
-        s += 0x9e3779b97f4a7c15ULL;
-        uint64_t z = s;
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-        out[i] = (uint8_t)(z ^ (z >> 31));
-    }
+bool sg_random_bytes(uint8_t *out, size_t n) {
+    if (n == 0) return true;
+    if (!out || n > (size_t)INT32_MAX) return false;
+    return RAND_bytes(out, (int)n) == 1;
 }
 
-void sagada_random_bytes(int64_t n, gs_rref out) {
-    if (n <= 0 || n > 65536) return;
+bool sagada_random_bytes(int64_t n, gs_rref out) {
+    if (n <= 0 || n > 65536) return false;
     uint8_t stack_buf[256];
     uint8_t *buf = (n <= (int64_t)sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc((size_t)n);
-    if (!buf) return;
-    sg_random_bytes(buf, (size_t)n);
-    sg_rref_append(out, buf, n);
+    if (!buf) return false;
+    bool ok = sg_random_bytes(buf, (size_t)n);
+    if (ok) sg_rref_append(out, buf, n);
     if (buf != stack_buf) free(buf);
+    return ok;
 }
 
 void sagada_sha256(sagada_bytes_t data, gs_rref out) {

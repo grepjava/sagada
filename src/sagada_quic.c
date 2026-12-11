@@ -796,7 +796,12 @@ static sg_quic_conn_t *sg_qconn_create(uint64_t tls_ctx_h, bool is_server,
         sg_buf_init(&c->spaces[i].crypto_tx);
     }
 
-    sg_random_bytes(c->local_cid, SG_QUIC_CID_LEN);
+    if (!sg_random_bytes(c->local_cid, SG_QUIC_CID_LEN)) {
+        sg_buf_free(&c->peer_addr);
+        SSL_free(ssl);
+        free(c);
+        return NULL;
+    }
     if (is_server) {
         if (peer_cid && peer_cid_len > 0 && peer_cid_len <= 20) {
             memcpy(c->peer_cid, peer_cid, (size_t)peer_cid_len);
@@ -814,7 +819,12 @@ static sg_quic_conn_t *sg_qconn_create(uint64_t tls_ctx_h, bool is_server,
         SSL_set_accept_state(ssl);
     } else {
         /* Client generates random 8-byte initial DCID */
-        sg_random_bytes(c->orig_dcid, SG_QUIC_CID_LEN);
+        if (!sg_random_bytes(c->orig_dcid, SG_QUIC_CID_LEN)) {
+            sg_buf_free(&c->peer_addr);
+            SSL_free(ssl);
+            free(c);
+            return NULL;
+        }
         c->orig_dcid_len = SG_QUIC_CID_LEN;
         memcpy(c->peer_cid, c->orig_dcid, SG_QUIC_CID_LEN);
         c->peer_cid_len = SG_QUIC_CID_LEN;

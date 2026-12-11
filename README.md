@@ -60,16 +60,16 @@ All networking, event loops, work-stealing scheduling, buffered I/O, timers, can
 | Automatic `405` + `Allow` & `HEAD` fallback | Built into router matching & response serializer | [`src/sagada_router.c`](src/sagada_router.c) |
 | `.with_state(Arc<T>)` | `with_state(app, store)` + thread-safe `StateStore` (rwlock KV, counters, handles) | [`state.goose`](state.goose) |
 | `Path<T>`, `Query<T>`, `HeaderMap`, `TypedHeader` | `path_param`, `path_param_i64`, `query_param`, `query_param_i64`, `header`, `bearer_token`, `basic_auth`, `cookie` | [`extract.goose`](extract.goose) |
-| `Json<T>`, `Form<T>`, `Multipart`, `Bytes`, `Extension<T>` | `extract_json_body` (+ stdlib `json::parse`) & `json_rejection` (415/400/422), `form_field`, `multipart_*`, `body_bytes`, `ext_set`/`ext_get` | [`extract.goose`](extract.goose) |
+| `Json<T>`, `Form<T>`, `Multipart`, `Bytes`, `Extension<T>` | `extract_json<T>`, `extract_json_body`, `json_response`, `json_rejection` (415/413/400/422), `form_param`, `multipart_*`, `body_bytes`, `ext_set`/`ext_get` | [`extract.goose`](extract.goose), [`json_codec.goose`](json_codec.goose) |
 | `IntoResponse` (`Html`, `Json`, `Redirect`, status tuples) | `text`, `html`, `json_raw`, `bytes`, `status`, `no_content`, `redirect_*`, `error_json`, `with_header`, `set_cookie` | [`response.goose`](response.goose) |
 | `tower_http` layers + `.layer()` / `.route_layer()` | `layer_request_id`, `layer_trace`, `layer_cors*`, `layer_body_limit`, `layer_timeout_ms`, `layer_concurrency_limit`, `layer_rate_limit`, `layer_set_header*`, `layer_normalize_path`, `layer_middleware`, plus `route_layer_*` | [`router.goose`](router.goose), [`middleware.goose`](middleware.goose) |
 | `axum::serve` + graceful shutdown | `start_server`, `start_async_server`, `stop_server`, `serve`, `serve_with_shutdown`, `serve_async_with_shutdown` | [`server.goose`](server.goose) |
-| `axum::extract::ws::WebSocketUpgrade` | `ws_begin_upgrade`, `ws_try_next`, `ws_wait_readable`, `ws_try_flush`, `ws_wait_writable`, `ws_payload`, `ws_queue_*` | [`ws.goose`](ws.goose), [`src/sagada_ws.c`](src/sagada_ws.c) |
+| `axum::extract::ws::WebSocketUpgrade` | `ws_begin_upgrade`, `ws_try_next`, `ws_wait_readable`, `ws_try_flush`, `ws_wait_writable`, `ws_payload`, `ws_queue_*` | [`ws.goose`](ws.goose) |
 | `axum::response::Sse` | `sse_begin`, `sse_queue_event`, `sse_queue_data`, `sse_queue_comment`, `sse_try_flush`, `sse_wait_writable` | [`sse.goose`](sse.goose) |
 | `tower_http::services::ServeDir` / `ServeFile` | `serve_dir`, `serve_file`, `static_fs_start` + `static_fs_finish` (async via `baguio::fs_read`), ETag/304, Range/206/416, traversal guard | [`static_files.goose`](static_files.goose) |
 | `axum::body::Body` chunked streaming | `stream_begin`, `stream_queue_chunk`, `stream_queue_finish`, `stream_try_flush`, `stream_wait_writable` | [`stream.goose`](stream.goose) |
 | IETF **RUFH** (`draft-ietf-httpbis-resumable-upload`) | `RufhStore`, `rufh_dispatch`, `rufh_queue_104` (`104`), `POST`/`HEAD`/`PATCH`/`DELETE`, atomic `.part`→`.done`, TTL sweep | [`rufh.goose`](rufh.goose), [`src/sagada_rufh.c`](src/sagada_rufh.c) |
-| `tower_http::compression` (`gzip`/`deflate`) | `layer_compression`, `layer_compression_min_bytes`, `gzip_*`, `deflate_*`, `Vary: Accept-Encoding` | [`compression.goose`](compression.goose), [`src/sagada_crypto_gzip.c`](src/sagada_crypto_gzip.c) |
+| `tower_http::compression` (`gzip`/`deflate`) | `layer_compression`, `layer_compression_min_bytes`, `gzip_*`, `deflate_*`, `Vary: Accept-Encoding` | [`compression.goose`](compression.goose) |
 | `axum_extra::extract::cookie::{Signed,Private}CookieJar` | `set_signed_cookie`, `signed_cookie*` (HMAC-SHA256), `set_private_cookie`, `private_cookie*` (ChaCha20-Poly1305 + AAD + key rotation) | [`cookies.goose`](cookies.goose), [`src/sagada_crypto_gzip.c`](src/sagada_crypto_gzip.c) |
 | Unix Domain Socket HTTP/1.1 server | `start_unix_server`, `start_async_unix_server`, `serve_unix_with_shutdown` on `baguio::UnixListener` | [`server.goose`](server.goose) |
 | `axum-server` TLS 1.3 + ALPN (`h2` / `http/1.1`) | `tls_server_new*`, `tls_reload` (zero-downtime), `tls_generate_self_signed`, `start_tls_server` (auto-negotiates `h2` & `http/1.1` on same port) | [`tls.goose`](tls.goose), [`src/sagada_tls.c`](src/sagada_tls.c) |
@@ -164,6 +164,7 @@ sagada/
 ├── state.goose            # Thread-safe StateStore, RateLimiter, ServerMetrics
 ├── response.goose         # Ergonomic response builders, redirects, cookies, JSON errors
 ├── extract.goose          # Path, Query, Header, Auth, Cookie, Body, Json, Form, Multipart, Ext
+├── json_codec.goose       # Generic typed JSON serializer/deserializer (reflection-based)
 ├── router.goose           # Radix-tree Router, nest/merge/fallback, Tower-HTTP layers
 ├── middleware.goose       # Onion-model layer execution & custom middleware pipeline
 ├── server.goose           # Multi-core HTTP/1.1, Unix, h2c, TLS 1.3+ALPN & HTTP/3+WT servers
@@ -176,7 +177,7 @@ sagada/
 ├── sse.goose              # Server-Sent Events (text/event-stream) streaming API
 ├── stream.goose           # HTTP/1.1 Transfer-Encoding: chunked streaming response API
 ├── rufh.goose             # RUFH Resumable Uploads (104/POST/HEAD/PATCH/DELETE + store)
-├── compression.goose      # RFC 1951 Deflate & RFC 1952 GZIP helpers
+├── compression.goose      # RFC 1950 zlib Deflate, RFC 1951 raw Deflate & RFC 1952 GZIP
 ├── cookies.goose          # Signed (HMAC-SHA256) & Private (ChaCha20-Poly1305) CookieJar
 ├── static_files.goose     # ServeDir / ServeFile, ETag/304, Range/206/416, async baguio::fs
 ├── observability.goose    # Prometheus /metrics (sagada + baguio), W3C traceparent, JSON logs
@@ -184,11 +185,10 @@ sagada/
 ├── include/sagada.h       # Public C11 FFI header
 ├── src/
 │   ├── sagada_internal.h  # Cross-platform rwlock/mutex, alias-safe buffer, KV & ASCII helpers
-│   ├── sagada_http.c      # HTTP/1.1 parser, chunked/multipart/query/cookie codecs, serializer
-│   ├── sagada_router.c    # Compressed segment radix tree, nest/merge, built-in layer engine
-│   ├── sagada_state.c     # Rwlock StateStore, token-bucket RateLimiter, lock-free Metrics
-│   ├── sagada_ws.c        # Self-contained SHA-1, Base64, RFC 6455 frame codec
-│   ├── sagada_crypto_gzip.c # SHA-256, HMAC-SHA256, ChaCha20-Poly1305, Base64url, Deflate/GZIP
+│   ├── sagada_http.c      # Cross-yield Request/Response storage & parse-once query/form/mp caches
+│   ├── sagada_router.c    # Compressed segment radix tree, nest/merge, layer config store
+│   ├── sagada_state.c     # Rwlock StateStore, RateLimiter, lock-free Metrics & BufBag
+│   ├── sagada_crypto_gzip.c # OpenSSL EVP (SHA-256, HMAC, ChaCha20-Poly1305) & strict RAND_bytes
 │   ├── sagada_rufh.c      # Thread-safe RUFH resumable upload session store (memory/disk)
 │   ├── sagada_tls.c       # OpenSSL memory-BIO TLS 1.3 / ALPN / SNI / cert hot-reload
 │   ├── sagada_h2.c        # Pure C11 RFC 9113 HTTP/2 & RFC 7541 HPACK + Huffman engine
@@ -203,10 +203,10 @@ sagada/
 │   ├── observability_server.goose # Prometheus /metrics + W3C traceparent + JSON access log demo
 │   └── http_bench.goose   # Multi-core keep-alive throughput benchmark
 └── test/
-    ├── run_tests.sh       # Automated runner for all 16 Goose test suites
+    ├── run_tests.sh       # Automated runner for all 17 Goose test suites
     ├── run_sanitizers.sh  # Strict C11 warning/hardening + UBSan/ASan/TSan audit
     ├── c_audit.c          # Standalone multi-threaded C11 engine stress harness
-    └── test_*.goose       # 16 comprehensive unit, integration, protocol, and soak suites
+    └── test_*.goose       # 17 comprehensive unit, integration, protocol, and soak suites
 ```
 
 ---

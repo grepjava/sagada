@@ -9,6 +9,7 @@ const R_PUBLIC: i64  = 1;
 const R_SECRET: i64  = 2;
 const R_UPLOAD: i64  = 3;
 const R_LIMITED: i64 = 4;
+const R_VARY: i64    = 5;
 
 const MW_OUTER: i64 = 10;
 const MW_INNER: i64 = 20;
@@ -76,6 +77,7 @@ fn dispatch(ctx: sagada::Context) -> sagada::Response {
         },
         R_UPLOAD  => sagada::text(str("bytes:", sagada::body_len(ctx))),
         R_LIMITED => sagada::text("allowed"),
+        R_VARY    => sagada::with_header(sagada::text("vary-ok"), "Vary", "Accept-Encoding"),
         _         => sagada::not_found("nope"),
     }
 }
@@ -188,5 +190,56 @@ fn main() {
 
     sagada::router_destroy(app);
     sagada::rate_limiter_destroy(lim);
+
+    // 7. CORS hardening: wildcard `*` + credentials NEVER reflects Origin or sends Allow-Credentials;
+    //    explicit origin + credentials DOES, and existing `Vary` header is preserved & merged!
+    {
+        // 7a. Wildcard + allow_credentials=true must still emit `*` and NO Allow-Credentials
+        let app_wc = sagada::router_new();
+        let _ = sagada::get(app_wc, "/v", R_VARY);
+        sagada::layer_cors(app_wc, "*", "GET,POST", "Content-Type", "", true, 600);
+
+        let req_pre = sagada::test_req_new(sagada::METHOD_OPTIONS, "/v", "");
+        sagada::test_req_header(req_pre, "Origin", "https://evil.example");
+        sagada::test_req_header(req_pre, "Access-Control-Request-Method", "GET");
+        let rp = sagada::oneshot_req(app_wc, req_pre, dispatch);
+        assert(sagada::resp_status(rp) == 204);
+        let ao, ao_ok = sagada::resp_header(rp, "Access-Control-Allow-Origin");
+        assert(ao_ok && ao[..] == "*");
+        assert(!sagada::resp_has_header(rp, "Access-Control-Allow-Credentials"));
+        sagada::request_destroy(req_pre);
+        sagada::response_destroy(rp);
+
+        let req_norm = sagada::test_req_new(sagada::METHOD_GET, "/v", "");
+        sagada::test_req_header(req_norm, "Origin", "https://evil.example");
+        let rn = sagada::oneshot_req(app_wc, req_norm, dispatch);
+        assert(sagada::resp_status(rn) == 200);
+        let ao2, ao2_ok = sagada::resp_header(rn, "Access-Control-Allow-Origin");
+        assert(ao2_ok && ao2[..] == "*");
+        assert(!sagada::resp_has_header(rn, "Access-Control-Allow-Credentials"));
+        sagada::request_destroy(req_norm);
+        sagada::response_destroy(rn);
+        sagada::router_destroy(app_wc);
+
+        // 7b. Explicit origin + credentials preserves pre-existing `Vary: Accept-Encoding` -> `Accept-Encoding, Origin`
+        let app_ex = sagada::router_new();
+        let _ = sagada::get(app_ex, "/v", R_VARY);
+        sagada::layer_cors(app_ex, "https://trusted.example", "GET,POST", "Content-Type", "", true, 600);
+
+        let req_ex = sagada::test_req_new(sagada::METHOD_GET, "/v", "");
+        sagada::test_req_header(req_ex, "Origin", "https://trusted.example");
+        let rex = sagada::oneshot_req(app_ex, req_ex, dispatch);
+        assert(sagada::resp_status(rex) == 200);
+        let aoe, aoe_ok = sagada::resp_header(rex, "Access-Control-Allow-Origin");
+        assert(aoe_ok && aoe[..] == "https://trusted.example");
+        let acc, acc_ok = sagada::resp_header(rex, "Access-Control-Allow-Credentials");
+        assert(acc_ok && acc[..] == "true");
+        let vary, vok = sagada::resp_header(rex, "Vary");
+        assert(vok && vary[..] == "Accept-Encoding, Origin");
+        sagada::request_destroy(req_ex);
+        sagada::response_destroy(rex);
+        sagada::router_destroy(app_ex);
+    }
+
     print("test_middleware: ALL PASSED!\n");
 }

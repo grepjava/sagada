@@ -9,7 +9,7 @@ import .http;
 import .extract;
 import .response;
 
-extern fn sagada_random_bytes(n: i64, out: u8[>..]&);
+extern fn sagada_random_bytes(n: i64, out: u8[>..]&) -> bool;
 extern fn sagada_sha256(data: const u8[:], out: u8[>..]&);
 extern fn sagada_hmac_sha256(key: const u8[:], data: const u8[:], out: u8[>..]&);
 extern fn sagada_aead_seal(key32: const u8[:], nonce12: const u8[:],
@@ -131,8 +131,7 @@ fn sagada_cookie_verify(key: const u8[:], name: const u8[:], signed_val: const u
 fn sagada_cookie_encrypt(key: const u8[:], name: const u8[:], plaintext: const u8[:], out: u8[>..]&) {
     let k32 = cookie_derive_key32(key);
     var raw: u8[>..] = [];
-    sagada_random_bytes(12, raw);
-    if raw.len != 12 { return; }
+    if !sagada_random_bytes(12, raw) || raw.len != 12 { return; }
     var nonce: u8[12] = [0; 12];
     var i: i64 = 0;
     while i < 12 { nonce[i] = raw[i]; i += 1; }
@@ -223,6 +222,7 @@ fn set_private_cookie(r: Response, key: const u8[:], name: const u8[:], value: c
                       path: const u8[:], max_age: i64, http_only: bool, secure: bool,
                       same_site: const u8[:]) -> Response {
     let sealed = cookie_encrypt(key, name, value);
+    if sealed.len == 0 { return r; }
     return set_cookie(r, name, sealed[..], path, max_age, http_only, secure, same_site);
 }
 

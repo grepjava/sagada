@@ -348,10 +348,22 @@ fn main() {
     let _, bad_gz_ok = sagada::gzip_decompress(bad_gz[..]);
     assert(!bad_gz_ok);
 
+    // RFC 1950 zlib-wrapped deflate (`Content-Encoding: deflate`): 0x78 0x9C + Adler-32 trailer
     let df = sagada::deflate_compress(orig[..]);
-    assert(df.len > 0 && df.len < 250);
+    assert(df.len > 6 && df.len < 250);
+    assert(df[0] == 0x78 && df[1] == 0x9C);
     let df_dec, df_ok = sagada::deflate_decompress(df[..]);
     assert(df_ok && df_dec[..] == orig[..]);
+    // Corrupted Adler-32 trailer must fail verification
+    var bad_df: u8[>..] = [];
+    bad_df.append(df[..]);
+    bad_df[bad_df.len - 1] = bad_df[bad_df.len - 1] ^ 0xff;
+    let _, bad_df_ok = sagada::deflate_decompress(bad_df[..]);
+    assert(!bad_df_ok);
+    // Raw RFC 1951 deflate helper also round-trips cleanly
+    let rdf = sagada::raw_deflate_compress(orig[..]);
+    let rdf_dec, rdf_ok = sagada::raw_deflate_decompress(rdf[..]);
+    assert(rdf_ok && rdf_dec[..] == orig[..]);
 
     // Router compression layer test
     let r = sagada::router_new();
@@ -400,14 +412,57 @@ fn main() {
     sagada::response_destroy(res_tiny);
     sagada::request_destroy(req_tiny);
 
-    // 1d. No Accept-Encoding -> raw uncompressed body
+    // 1d. No Accept-Encoding -> raw uncompressed body, STILL emits `Vary: Accept-Encoding`!
     let req_raw = sagada::test_req_new(sagada::METHOD_GET, "/big", "");
     let res_raw = sagada::oneshot_req(r, req_raw, sync_dispatch);
     assert(!sagada::resp_has_header(res_raw, "Content-Encoding"));
+    let vary_raw, has_vary_raw = sagada::resp_header(res_raw, "Vary");
+    assert(has_vary_raw && contains_sub(vary_raw[..], "Accept-Encoding"));
     let braw = sagada::resp_body(res_raw);
     assert(braw[..] == orig[..]);
     sagada::response_destroy(res_raw);
     sagada::request_destroy(req_raw);
+
+    // 1e. RFC 9110 q-value negotiation: higher q wins (`deflate;q=1.0` beats `gzip;q=0.5`),
+    //     wildcard `*` selects gzip, and `gzip;q=0, deflate;q=0` stays uncompressed with `Vary`.
+    {
+        let req_q1 = sagada::test_req_new(sagada::METHOD_GET, "/big", "");
+        sagada::test_req_header(req_q1, "Accept-Encoding", "gzip;q=0.5, deflate;q=1.0");
+        let res_q1 = sagada::oneshot_req(r, req_q1, sync_dispatch);
+        let ce1, ok1 = sagada::resp_header(res_q1, "Content-Encoding");
+        assert(ok1 && ce1[..] == "deflate");
+        let b1 = sagada::resp_body(res_q1);
+        assert(b1.len > 6 && b1[0] == 0x78 && b1[1] == 0x9C);
+        let u1, uok1 = sagada::deflate_decompress(b1[..]);
+        assert(uok1 && u1[..] == orig[..]);
+        sagada::response_destroy(res_q1);
+        sagada::request_destroy(req_q1);
+
+        let req_q2 = sagada::test_req_new(sagada::METHOD_GET, "/big", "");
+        sagada::test_req_header(req_q2, "Accept-Encoding", "gzip;q=0, *;q=0.5");
+        let res_q2 = sagada::oneshot_req(r, req_q2, sync_dispatch);
+        let ce2, ok2 = sagada::resp_header(res_q2, "Content-Encoding");
+        assert(ok2 && ce2[..] == "deflate");
+        sagada::response_destroy(res_q2);
+        sagada::request_destroy(req_q2);
+
+        let req_q3 = sagada::test_req_new(sagada::METHOD_GET, "/big", "");
+        sagada::test_req_header(req_q3, "Accept-Encoding", "*;q=0.5");
+        let res_q3 = sagada::oneshot_req(r, req_q3, sync_dispatch);
+        let ce3, ok3 = sagada::resp_header(res_q3, "Content-Encoding");
+        assert(ok3 && ce3[..] == "gzip");
+        sagada::response_destroy(res_q3);
+        sagada::request_destroy(req_q3);
+
+        let req_q4 = sagada::test_req_new(sagada::METHOD_GET, "/big", "");
+        sagada::test_req_header(req_q4, "Accept-Encoding", "gzip;q=0, deflate;q=0");
+        let res_q4 = sagada::oneshot_req(r, req_q4, sync_dispatch);
+        assert(!sagada::resp_has_header(res_q4, "Content-Encoding"));
+        let v4, vok4 = sagada::resp_header(res_q4, "Vary");
+        assert(vok4 && contains_sub(v4[..], "Accept-Encoding"));
+        sagada::response_destroy(res_q4);
+        sagada::request_destroy(req_q4);
+    }
 
     // ========================================================================
     // 2. Signed & Private (Encrypted) Cookie Jar + Tamper & Rotation Tests

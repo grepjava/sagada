@@ -101,7 +101,41 @@ root struct CreateOrderResp {
 // HTTP Test Router
 // ============================================================================
 
+
+struct ByteArraysAndBounded {
+    raw_id: u8[16],
+    tag10: u8[..10],
+    one: u8[..1],
+}
+
+root struct RuntimeBoundedOk {
+    label: u8[..] = [..32],
+}
+
+root struct RuntimeBoundedZeroCap {
+    label: u8[..],
+}
+
+struct BigFixedBuf {
+    buf: u8[..4096] = "",
+}
+
+root struct BigBufBatch {
+    rows: BigFixedBuf[>..],
+}
+
+struct FloatBox {
+    a: f32,
+    b: f64,
+}
+
+struct I64Box {
+    n: i64,
+}
+
 const R_CREATE_ORDER: i64 = 1;
+const R_TINY_LIMIT: i64   = 3;
+const R_FLOATS: i64       = 4;
 const R_EVENT: i64        = 2;
 
 fn dispatch(ctx: sagada::Context) -> sagada::Response {
@@ -138,6 +172,24 @@ fn dispatch(ctx: sagada::Context) -> sagada::Response {
                 return sagada::json_rejection(rc, err[..]);
             }
             return sagada::json_response_enum(ev);
+        },
+        R_TINY_LIMIT => {
+            var req = Address { .. };
+            var err: u8[>..] = [];
+            let rc = sagada::extract_json(ctx, 24, req, err);
+            if rc != sagada::STATUS_OK {
+                return sagada::json_rejection(rc, err[..]);
+            }
+            return sagada::json_response(req);
+        },
+        R_FLOATS => {
+            var box = FloatBox { .. };
+            var err: u8[>..] = [];
+            let rc = sagada::extract_json(ctx, box, err);
+            if rc != sagada::STATUS_OK {
+                return sagada::json_rejection(rc, err[..]);
+            }
+            return sagada::json_response(box);
         },
         _ => sagada::not_found("not found"),
     }
@@ -507,11 +559,173 @@ fn test_http_extract_and_response() {
     sagada::router_destroy(app);
 }
 
+
+fn test_codec_security_and_edge_cases() {
+    var err: u8[>..] = [];
+
+    // 1. Out-of-range floats rejected (1e39 -> f32, 1e400 -> f64, -1e39 -> f32)
+    {
+        var fb = FloatBox { .. };
+        assert(!sagada::json_from_bytes("{\"a\":1e39,\"b\":1.0}", fb, err));
+        assert(err[..] == "a: float out of range for f32");
+
+        assert(!sagada::json_from_bytes("{\"a\":-1e39,\"b\":1.0}", fb, err));
+        assert(err[..] == "a: float out of range for f32");
+
+        assert(!sagada::json_from_bytes("{\"a\":1.0,\"b\":1e400}", fb, err));
+        assert(err[..] == "b: float out of range for f64");
+
+        // Finite f32 boundary succeeds
+        assert(sagada::json_from_bytes("{\"a\":3.4e38,\"b\":1e308}", fb, err));
+        assert(fb.a > 3.3e38 && fb.b > 9e307);
+    }
+
+    // 2. Byte arrays (`u8[16]`) and non-power-of-2 bounded strings (`u8[..10]`, `u8[..1]`) round-trip!
+    {
+        var src = ByteArraysAndBounded {
+            raw_id: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255],
+            tag10: "abcdefghij",
+            one: "Z",
+        };
+        let encoded = sagada::json_to_string(src);
+        assert(contains_substr(encoded[..], "\"raw_id\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]"));
+        assert(contains_substr(encoded[..], "\"tag10\":\"abcdefghij\""));
+        assert(contains_substr(encoded[..], "\"one\":\"Z\""));
+
+        var dst = ByteArraysAndBounded { .. };
+        assert(sagada::json_from_bytes(encoded[..], dst, err));
+        assert(dst.raw_id[0] == 0 && dst.raw_id[15] == 255);
+        assert(dst.tag10[..] == "abcdefghij");
+        assert(dst.one[..] == "Z");
+    }
+
+    // 3. Runtime-bounded `u8[..]` with `= [..32]` round-trips; default cap-0 gives clear error
+    {
+        var ok_dst = RuntimeBoundedOk { .. };
+        assert(sagada::json_from_bytes("{\"label\":\"hello bounded\"}", ok_dst, err));
+        assert(ok_dst.label[..] == "hello bounded");
+        assert(sagada::json_to_string(ok_dst)[..] == "{\"label\":\"hello bounded\"}");
+
+        var zero_dst = RuntimeBoundedZeroCap { .. };
+        assert(!sagada::json_from_bytes("{\"label\":\"x\"}", zero_dst, err));
+        assert(contains_substr(err[..], "capacity 0"));
+    }
+
+    // 4. Decoded allocation budget prevents memory amplification via `BigFixedBuf[>..]`
+    {
+        // 4,000 empty `{}` objects (~12 KiB JSON) into `u8[..4096]` structs would allocate >16 MiB
+        var body: u8[>..] = [];
+        body.append("{\"rows\":[");
+        for i in 4000 {
+            if i > 0 { body.push(','); }
+            body.append("{}");
+        }
+        body.append("]}");
+        var batch = BigBufBatch { .. };
+        assert(!sagada::json_from_bytes(body[..], batch, err));
+        assert(contains_substr(err[..], "decoded allocation budget exceeded"));
+        // Stopped early (far fewer than 4,000 elements allocated)
+        assert(batch.rows.len < 64);
+    }
+
+    // 5. Duplicate object keys rejected (flat field, nested struct merge, and unknown keys)
+    {
+        var addr = Address { .. };
+        assert(!sagada::json_from_bytes("{\"zip\":\"10001\",\"zip\":\"10002\"}", addr, err));
+        assert(err[..] == "zip: duplicate field");
+
+        var env = UserEnvelope { .. };
+        assert(!sagada::json_from_bytes("{\"user\":{\"zip\":\"1\"},\"user\":{\"floor\":2}}", env, err));
+        assert(err[..] == "user: duplicate field");
+
+        assert(!sagada::json_from_bytes("{\"extra\":1,\"extra\":2,\"zip\":\"10001\"}", addr, err));
+        assert(err[..] == "extra: duplicate field");
+    }
+
+    // 6. `i64` out-of-range reports range error (NOT syntax error)
+    {
+        var box = I64Box { .. };
+        assert(!sagada::json_from_bytes("{\"n\":9223372036854775808}", box, err));
+        assert(err[..] == "n: integer out of range for i64");
+
+        assert(!sagada::json_from_bytes("{\"n\":-9223372036854775809}", box, err));
+        assert(err[..] == "n: integer out of range for i64");
+
+        assert(!sagada::json_from_bytes("{\"n\":999999999999999999999999999}", box, err));
+        assert(err[..] == "n: integer out of range for i64");
+
+        // Exact i64 min/max succeed
+        assert(sagada::json_from_bytes("{\"n\":-9223372036854775808}", box, err));
+        assert(box.n == -9223372036854775807 - 1);
+        assert(sagada::json_from_bytes("{\"n\":9223372036854775807}", box, err));
+        assert(box.n == 9223372036854775807);
+    }
+
+    // 7. `json_rejection(413)` returns HTTP 413 (not 400)
+    {
+        let r413 = sagada::json_rejection(sagada::STATUS_PAYLOAD_TOO_LARGE);
+        assert(sagada::resp_status(r413) == 413);
+        sagada::response_destroy(r413);
+    }
+
+    // 8. HTTP `extract_json` direct 413 limit (without layer_body_limit), 422 on float overflow,
+    //    and strict Content-Type rejecting `application/jsonl`, `text/plain; x=a+json`, `application/+json`
+    {
+        let app2 = sagada::router_new();
+        let _ = sagada::post(app2, "/tiny", R_TINY_LIMIT);
+        let _ = sagada::post(app2, "/floats", R_FLOATS);
+
+        // Direct extractor 413 (no layer_body_limit on app2!)
+        let req_big = sagada::test_req_new(sagada::METHOD_POST, "/tiny", "{\"zip\":\"012345678901234567890123456789\"}");
+        sagada::test_req_header(req_big, "Content-Type", "application/json");
+        let r_big = sagada::oneshot_req(app2, req_big, dispatch);
+        assert(sagada::resp_status(r_big) == 413);
+        sagada::request_destroy(req_big);
+        sagada::response_destroy(r_big);
+
+        // Out-of-range float -> HTTP 422
+        let req_f = sagada::test_req_new(sagada::METHOD_POST, "/floats", "{\"a\":1e39,\"b\":1.0}");
+        sagada::test_req_header(req_f, "Content-Type", "application/json");
+        let r_f = sagada::oneshot_req(app2, req_f, dispatch);
+        assert(sagada::resp_status(r_f) == 422);
+        assert(contains_substr(sagada::resp_body(r_f)[..], "float out of range for f32"));
+        sagada::request_destroy(req_f);
+        sagada::response_destroy(r_f);
+
+        // Strict Content-Type rejections -> HTTP 415
+        let bad_cts: const u8[:][4] = [
+            "application/jsonl",
+            "text/plain; x=a+json",
+            "application/+json",
+            "application/plain; x=a+json",
+        ];
+        for i in bad_cts.len {
+            let req_ct = sagada::test_req_new(sagada::METHOD_POST, "/floats", "{\"a\":1.0,\"b\":2.0}");
+            sagada::test_req_header(req_ct, "Content-Type", bad_cts[i]);
+            let r_ct = sagada::oneshot_req(app2, req_ct, dispatch);
+            assert(sagada::resp_status(r_ct) == 415);
+            sagada::request_destroy(req_ct);
+            sagada::response_destroy(r_ct);
+        }
+
+        // Valid `+json` with parameters -> HTTP 200
+        let req_ok = sagada::test_req_new(sagada::METHOD_POST, "/floats", "{\"a\":1.5,\"b\":2.5}");
+        sagada::test_req_header(req_ok, "Content-Type", "application/problem+json; charset=utf-8");
+        let r_ok = sagada::oneshot_req(app2, req_ok, dispatch);
+        assert(sagada::resp_status(r_ok) == 200);
+        sagada::request_destroy(req_ok);
+        sagada::response_destroy(r_ok);
+
+        sagada::router_destroy(app2);
+    }
+}
+
 fn main() {
     test_primitives_roundtrip();
     test_nested_struct_arrays_nullable_enums();
     test_defaults_and_unknown_keys();
     test_error_paths_and_validation();
     test_http_extract_and_response();
+    test_codec_security_and_edge_cases();
     print("PASS: test_typed_json (primitives, strings, arrays, nested structs, defaults, Nullable, enums, error paths, HTTP 201/415/413/400/422)");
 }

@@ -19,17 +19,31 @@ fn no_middleware(ctx: Context, mw_id: i64, phase: i64, res: Response) -> Respons
     return res;
 }
 
-// Evaluate CORS origin matching against layer config (s1 = allow_origin, bool_param = credentials).
-fn mw_cors_origin_allowed(allow_origin_cfg: const u8[:], allow_creds: bool,
+// Merge a token into the response `Vary` header without duplicating existing tokens.
+fn mw_append_vary(resp_h: u64, token: const u8[:]) {
+    if resp_h == 0 || token.len == 0 { return; }
+    var cur: u8[>..] = [];
+    if sagada_resp_header_get(resp_h, "Vary", cur) && cur.len > 0 {
+        if http_contains_token_ci(cur[..], "*") || http_contains_token_ci(cur[..], token) {
+            return;
+        }
+        cur.append(", ");
+        cur.append(token);
+        sagada_resp_set_header(resp_h, "Vary", cur[..]);
+    } else {
+        sagada_resp_set_header(resp_h, "Vary", token);
+    }
+}
+
+// Evaluate CORS origin matching against layer config (s1 = allow_origin).
+// Per Fetch/CORS security rules, wildcard "*" NEVER reflects an arbitrary Origin
+// and NEVER pairs with `Access-Control-Allow-Credentials: true`.
+fn mw_cors_origin_allowed(allow_origin_cfg: const u8[:],
                           has_origin: bool, origin: const u8[:],
                           out_origin: u8[>..]&) -> bool {
     out_origin.resize(0);
     if allow_origin_cfg.len == 1 && allow_origin_cfg[0] == '*' {
-        if allow_creds && has_origin && origin.len > 0 {
-            out_origin.append(origin);
-        } else {
-            out_origin.push('*');
-        }
+        out_origin.push('*');
         return true;
     }
     if !has_origin || origin.len <= 0 { return false; }
@@ -40,18 +54,18 @@ fn mw_cors_origin_allowed(allow_origin_cfg: const u8[:], allow_creds: bool,
     return false;
 }
 
-// Execute a single built-in layer in BEFORE phase. Returns Response with handle != 0 to short-circuit.
-fn mw_run_builtin_before(ctx: Context, route_id: i64, idx: i64, kind: i64) -> Response {
-    let rh = ctx.router.handle;
+// Execute a single built-in layer in BEFORE phase using a single-lock snapshot.
+// Returns Response with handle != 0 to short-circuit.
+fn mw_run_builtin_before(ctx: Context, kind: i64,
+                         p_i64: i64, p_u64: u64, p_bool: bool,
+                         s1: const u8[:], s2: const u8[:], s3: const u8[:]) -> Response {
     let req_h = ctx.req.handle;
     let metrics_h = ctx.metrics.handle;
 
     if kind == LAYER_REQUEST_ID {
-        var hdr_name: u8[>..] = [];
-        sagada_router_layer_param_str(rh, route_id, idx, 1, hdr_name);
-        if hdr_name.len == 0 { hdr_name.append("X-Request-Id"); }
+        let hdr_name: const u8[:] = if s1.len > 0 { s1 } else { "X-Request-Id" };
         var idbuf: u8[>..] = [];
-        if !sagada_req_header_get(req_h, hdr_name[..], idbuf) || idbuf.len == 0 {
+        if !sagada_req_header_get(req_h, hdr_name, idbuf) || idbuf.len == 0 {
             idbuf.resize(0);
             sagada_next_request_id(idbuf);
         }
@@ -66,29 +80,22 @@ fn mw_run_builtin_before(ctx: Context, route_id: i64, idx: i64, kind: i64) -> Re
             let has_origin = sagada_req_header_get(req_h, "origin", origin);
             let has_acrm   = sagada_req_header_get(req_h, "access-control-request-method", acrm);
             if has_origin && has_acrm {
-                var cfg_origin: u8[>..] = [];
-                sagada_router_layer_param_str(rh, route_id, idx, 1, cfg_origin);
-                let allow_creds = sagada_router_layer_param_bool(rh, route_id, idx);
+                let is_star = s1.len == 1 && s1[0] == '*';
                 var allow_o: u8[>..] = [];
-                if mw_cors_origin_allowed(cfg_origin[..], allow_creds, has_origin, origin[..], allow_o) {
+                if mw_cors_origin_allowed(s1, has_origin, origin[..], allow_o) {
                     let resp_h = sagada_resp_create(STATUS_NO_CONTENT);
                     sagada_resp_set_header(resp_h, "Access-Control-Allow-Origin", allow_o[..]);
-                    var cfg_methods: u8[>..] = [];
-                    var cfg_headers: u8[>..] = [];
-                    sagada_router_layer_param_str(rh, route_id, idx, 2, cfg_methods);
-                    sagada_router_layer_param_str(rh, route_id, idx, 3, cfg_headers);
-                    sagada_resp_set_header(resp_h, "Access-Control-Allow-Methods", cfg_methods[..]);
-                    sagada_resp_set_header(resp_h, "Access-Control-Allow-Headers", cfg_headers[..]);
-                    if allow_creds {
+                    sagada_resp_set_header(resp_h, "Access-Control-Allow-Methods", s2);
+                    sagada_resp_set_header(resp_h, "Access-Control-Allow-Headers", s3);
+                    if p_bool && !is_star {
                         sagada_resp_set_header(resp_h, "Access-Control-Allow-Credentials", "true");
                     }
-                    let max_age = sagada_router_layer_param_i64(rh, route_id, idx);
-                    if max_age > 0 {
+                    if p_i64 > 0 {
                         var age: u8[>..] = [];
-                        router_append_i64(age, max_age);
+                        router_append_i64(age, p_i64);
                         sagada_resp_set_header(resp_h, "Access-Control-Max-Age", age[..]);
                     }
-                    sagada_resp_set_header(resp_h, "Vary", "Origin");
+                    mw_append_vary(resp_h, "Origin");
                     return Response { handle: resp_h };
                 }
             }
@@ -97,8 +104,7 @@ fn mw_run_builtin_before(ctx: Context, route_id: i64, idx: i64, kind: i64) -> Re
     }
 
     if kind == LAYER_BODY_LIMIT {
-        let limit = sagada_router_layer_param_i64(rh, route_id, idx);
-        if limit > 0 && sagada_req_body_len(req_h) > limit {
+        if p_i64 > 0 && sagada_req_body_len(req_h) > p_i64 {
             if metrics_h != 0 { sagada_metrics_on_body_limit(metrics_h); }
             let resp_h = sagada_resp_create(STATUS_PAYLOAD_TOO_LARGE);
             sagada_resp_set_header(resp_h, "Content-Type", "text/plain; charset=utf-8");
@@ -109,12 +115,11 @@ fn mw_run_builtin_before(ctx: Context, route_id: i64, idx: i64, kind: i64) -> Re
     }
 
     if kind == LAYER_RATE_LIMIT {
-        let lim_h = sagada_router_layer_param_u64(rh, route_id, idx);
-        if lim_h != 0 && !sagada_limiter_try_acquire(lim_h, 1) {
+        if p_u64 != 0 && !sagada_limiter_try_acquire(p_u64, 1) {
             if metrics_h != 0 { sagada_metrics_on_rate_limited(metrics_h); }
             let resp_h = sagada_resp_create(STATUS_TOO_MANY_REQUESTS);
             sagada_resp_set_header(resp_h, "Content-Type", "text/plain; charset=utf-8");
-            let retry = sagada_limiter_retry_after_secs(lim_h);
+            let retry = sagada_limiter_retry_after_secs(p_u64);
             var rbuf: u8[>..] = [];
             router_append_i64(rbuf, if retry > 0 { retry } else { 1 });
             sagada_resp_set_header(resp_h, "Retry-After", rbuf[..]);
@@ -132,10 +137,11 @@ fn mw_run_builtin_before(ctx: Context, route_id: i64, idx: i64, kind: i64) -> Re
     return mw_continue();
 }
 
-// Execute a single built-in layer in AFTER phase.
-fn mw_run_builtin_after(ctx: Context, route_id: i64, idx: i64, kind: i64,
+// Execute a single built-in layer in AFTER phase using a single-lock snapshot.
+fn mw_run_builtin_after(ctx: Context, kind: i64,
+                        p_i64: i64, p_u64: u64, p_bool: bool,
+                        s1: const u8[:], s2: const u8[:], s4: const u8[:],
                         res: Response, elapsed_us: i64) {
-    let rh = ctx.router.handle;
     let req_h = ctx.req.handle;
     let resp_h = res.handle;
     if resp_h == 0 { return; }
@@ -143,10 +149,8 @@ fn mw_run_builtin_after(ctx: Context, route_id: i64, idx: i64, kind: i64,
     if kind == LAYER_REQUEST_ID {
         var val: u8[>..] = [];
         if sagada_req_ext_get(req_h, "sagada.request_id", val) && val.len > 0 {
-            var hdr_name: u8[>..] = [];
-            sagada_router_layer_param_str(rh, route_id, idx, 1, hdr_name);
-            if hdr_name.len == 0 { hdr_name.append("X-Request-Id"); }
-            sagada_resp_set_header(resp_h, hdr_name[..], val[..]);
+            let hdr_name: const u8[:] = if s1.len > 0 { s1 } else { "X-Request-Id" };
+            sagada_resp_set_header(resp_h, hdr_name, val[..]);
         }
         return;
     }
@@ -154,53 +158,42 @@ fn mw_run_builtin_after(ctx: Context, route_id: i64, idx: i64, kind: i64,
     if kind == LAYER_CORS {
         var origin: u8[>..] = [];
         let has_origin = sagada_req_header_get(req_h, "origin", origin);
-        var cfg_origin: u8[>..] = [];
-        sagada_router_layer_param_str(rh, route_id, idx, 1, cfg_origin);
-        let allow_creds = sagada_router_layer_param_bool(rh, route_id, idx);
         var allow_o: u8[>..] = [];
-        let is_star = cfg_origin.len == 1 && cfg_origin[0] == '*';
+        let is_star = s1.len == 1 && s1[0] == '*';
         if (has_origin || is_star) &&
-           mw_cors_origin_allowed(cfg_origin[..], allow_creds, has_origin, origin[..], allow_o) {
+           mw_cors_origin_allowed(s1, has_origin, origin[..], allow_o) {
             if !sagada_resp_has_header(resp_h, "Access-Control-Allow-Origin") {
                 sagada_resp_set_header(resp_h, "Access-Control-Allow-Origin", allow_o[..]);
             }
-            var expose: u8[>..] = [];
-            sagada_router_layer_param_str(rh, route_id, idx, 4, expose);
-            if expose.len > 0 && !sagada_resp_has_header(resp_h, "Access-Control-Expose-Headers") {
-                sagada_resp_set_header(resp_h, "Access-Control-Expose-Headers", expose[..]);
+            if s4.len > 0 && !sagada_resp_has_header(resp_h, "Access-Control-Expose-Headers") {
+                sagada_resp_set_header(resp_h, "Access-Control-Expose-Headers", s4);
             }
-            if allow_creds && !sagada_resp_has_header(resp_h, "Access-Control-Allow-Credentials") {
+            if p_bool && !is_star && !sagada_resp_has_header(resp_h, "Access-Control-Allow-Credentials") {
                 sagada_resp_set_header(resp_h, "Access-Control-Allow-Credentials", "true");
             }
-            if has_origin && !sagada_resp_has_header(resp_h, "Vary") {
-                sagada_resp_set_header(resp_h, "Vary", "Origin");
+            if has_origin || !is_star {
+                mw_append_vary(resp_h, "Origin");
             }
         }
         return;
     }
 
     if kind == LAYER_SET_HEADER {
-        var key: u8[>..] = [];
-        sagada_router_layer_param_str(rh, route_id, idx, 1, key);
-        if key.len > 0 {
-            let only_if_missing = sagada_router_layer_param_bool(rh, route_id, idx);
-            if !only_if_missing || !sagada_resp_has_header(resp_h, key[..]) {
-                var val: u8[>..] = [];
-                sagada_router_layer_param_str(rh, route_id, idx, 2, val);
-                sagada_resp_set_header(resp_h, key[..], val[..]);
+        if s1.len > 0 {
+            if !p_bool || !sagada_resp_has_header(resp_h, s1) {
+                sagada_resp_set_header(resp_h, s1, s2);
             }
         }
         return;
     }
 
     if kind == LAYER_COMPRESSION {
-        let min_bytes = sagada_router_layer_param_i64(rh, route_id, idx);
-        apply_compression_layer(req_h, resp_h, min_bytes);
+        apply_compression_layer(req_h, resp_h, p_i64);
         return;
     }
 
     if kind == LAYER_TRACE {
-        if sagada_router_layer_param_bool(rh, route_id, idx) {
+        if p_bool {
             var line: u8[>..] = [];
             line.append("[sagada] ");
             let mn = method_name(sagada_req_method(req_h));
@@ -226,9 +219,7 @@ fn mw_run_builtin_after(ctx: Context, route_id: i64, idx: i64, kind: i64,
 
     if kind == LAYER_TRACE_JSON {
         w3c_apply_after(req_h, resp_h);
-        let sink_h = sagada_router_layer_param_u64(rh, route_id, idx);
-        let emit_stderr = sagada_router_layer_param_bool(rh, route_id, idx);
-        trace_emit_json(req_h, resp_h, elapsed_us, sink_h, emit_stderr);
+        trace_emit_json(req_h, resp_h, elapsed_us, p_u64, p_bool);
         return;
     }
 }
@@ -239,17 +230,28 @@ fn mw_run_builtin_after(ctx: Context, route_id: i64, idx: i64, kind: i64,
 // If short_circuit_response.handle != 0, layer `entered_count` short-circuited;
 // outer layers [entered_count-1..0] should still unwind in AFTER phase!
 fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
-    let count = sagada_router_layer_count(ctx.router.handle, route_id);
+    let rh = ctx.router.handle;
+    let count = sagada_router_layer_count(rh, route_id);
+    var p_i64: i64 = 0;
+    var p_u64: u64 = 0;
+    var p_bool = false;
+    var s1: u8[>..] = [];
+    var s2: u8[>..] = [];
+    var s3: u8[>..] = [];
+    var s4: u8[>..] = [];
     for i in count {
-        let kind = sagada_router_layer_kind(ctx.router.handle, route_id, i);
+        s1.resize(0);
+        s2.resize(0);
+        s3.resize(0);
+        s4.resize(0);
+        let kind = sagada_router_layer_snapshot(rh, route_id, i, p_i64, p_u64, p_bool, s1, s2, s3, s4);
         if kind == LAYER_CUSTOM {
-            let mw_id = sagada_router_layer_param_i64(ctx.router.handle, route_id, i);
-            let res = M(ctx, mw_id, MW_BEFORE, mw_continue());
+            let res = M(ctx, p_i64, MW_BEFORE, mw_continue());
             if res.handle != 0 {
                 return res, i;
             }
-        } else {
-            let res = mw_run_builtin_before(ctx, route_id, i, kind);
+        } else if kind > 0 {
+            let res = mw_run_builtin_before(ctx, kind, p_i64, p_u64, p_bool, s1[..], s2[..], s3[..]);
             if res.handle != 0 {
                 return res, i;
             }
@@ -261,18 +263,26 @@ fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
 // Unwind entered layers [entered_count-1..0] in AFTER phase (innermost -> outermost).
 fn run_layers_after<M>(ctx: Context, route_id: i64, entered_count: i64,
                        res_in: Response, elapsed_us: i64) -> Response {
+    let rh = ctx.router.handle;
     var res = res_in;
+    var p_i64: i64 = 0;
+    var p_u64: u64 = 0;
+    var p_bool = false;
+    var s1: u8[>..] = [];
+    var s2: u8[>..] = [];
+    var s3: u8[>..] = [];
+    var s4: u8[>..] = [];
     var i = entered_count - 1;
     while i >= 0 {
-        let kind = sagada_router_layer_kind(ctx.router.handle, route_id, i);
+        s1.resize(0);
+        s2.resize(0);
+        s3.resize(0);
+        s4.resize(0);
+        let kind = sagada_router_layer_snapshot(rh, route_id, i, p_i64, p_u64, p_bool, s1, s2, s3, s4);
         if kind == LAYER_CUSTOM {
-            let mw_id = sagada_router_layer_param_i64(ctx.router.handle, route_id, i);
-            res = M(ctx, mw_id, MW_AFTER, res);
-        } else if kind == LAYER_COMPRESSION {
-            let min_bytes = sagada_router_layer_param_i64(ctx.router.handle, route_id, i);
-            apply_compression_layer(ctx.req.handle, res.handle, min_bytes);
-        } else {
-            mw_run_builtin_after(ctx, route_id, i, kind, res, elapsed_us);
+            res = M(ctx, p_i64, MW_AFTER, res);
+        } else if kind > 0 {
+            mw_run_builtin_after(ctx, kind, p_i64, p_u64, p_bool, s1[..], s2[..], s4[..], res, elapsed_us);
         }
         i -= 1;
     }

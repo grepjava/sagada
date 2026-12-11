@@ -78,10 +78,12 @@ extern fn sagada_bufbag_create(num_bufs: i64, num_ints: i64) -> u64;
 extern fn sagada_bufbag_destroy(bag_h: u64);
 extern fn sagada_bufbag_clear(bag_h: u64, idx: i64);
 extern fn sagada_bufbag_len(bag_h: u64, idx: i64) -> i64;
-extern fn sagada_bufbag_append(bag_h: u64, idx: i64, data: const u8[:]);
-extern fn sagada_bufbag_set(bag_h: u64, idx: i64, data: const u8[:]);
+extern fn sagada_bufbag_append(bag_h: u64, idx: i64, data: const u8[:]) -> bool;
+extern fn sagada_bufbag_set(bag_h: u64, idx: i64, data: const u8[:]) -> bool;
 extern fn sagada_bufbag_consume(bag_h: u64, idx: i64, n: i64);
 extern fn sagada_bufbag_read(bag_h: u64, idx: i64, out: u8[>..]&);
+extern fn sagada_bufbag_peek_byte(bag_h: u64, idx: i64, rel_off: i64) -> i64;
+extern fn sagada_bufbag_read_range(bag_h: u64, idx: i64, rel_off: i64, len: i64, out: u8[>..]&) -> bool;
 extern fn sagada_bufbag_get_i64(bag_h: u64, idx: i64) -> i64;
 extern fn sagada_bufbag_set_i64(bag_h: u64, idx: i64, val: i64);
 

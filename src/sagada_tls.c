@@ -247,7 +247,7 @@ bool sagada_tls_generate_self_signed(sagada_bytes_t cn, gs_rref cert_pem_out, gs
     bool ok = true;
     if (X509_set_version(x509, 2) != 1) ok = false;
     uint8_t ser_raw[8];
-    sg_random_bytes(ser_raw, sizeof(ser_raw));
+    if (!sg_random_bytes(ser_raw, sizeof(ser_raw))) ok = false;
     ser_raw[0] &= 0x7f; /* positive serial */
     BIGNUM *bn = BN_bin2bn(ser_raw, (int)sizeof(ser_raw), NULL);
     if (bn) {

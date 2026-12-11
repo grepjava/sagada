@@ -2,14 +2,13 @@
  * (built on top of baguio's work-stealing async runtime & I/O reactor).
  *
  * Native C11 modules provide:
- *   - High-speed HTTP/1.1 request parser (request line, headers, Content-Length,
- *     Transfer-Encoding: chunked, Expect: 100-continue), URL/query/form/cookie/
- *     multipart extractors, and zero-copy Response serializer (sagada_http.c).
+ *   - Cross-yield HTTP Request & Response storage handles with parse-once
+ *     query/form/multipart caches (sagada_http.c).
  *   - Compressed radix-tree Router (matchit-inspired) supporting :param, {param},
  *     *wildcard, {*wildcard}, method bitmasks, automatic 405+Allow & HEAD,
  *     nest, merge, fallback, and composable Tower-style layer stacks (sagada_router.c).
  *   - Thread-safe StateStore (rwlock KV, atomic counters, handle registry),
- *     token-bucket RateLimiter, and lock-free ServerMetrics (sagada_state.c).
+ *     token-bucket RateLimiter, lock-free ServerMetrics, and BufBag (sagada_state.c).
  */
 
 #ifndef SAGADA_H
@@ -109,6 +108,29 @@ void     sagada_req_head_acc_read(uint64_t req_h, gs_rref out);
 void     sagada_req_head_acc_clear(uint64_t req_h);
 void     sagada_req_chk_get(uint64_t req_h, int64_t *state_out, int64_t *rem_out, gs_rref line_out);
 void     sagada_req_chk_set(uint64_t req_h, int64_t state, int64_t rem, sagada_bytes_t line);
+
+/* Parse-once query / form / multipart caches */
+bool     sagada_req_qcache_ready(uint64_t req_h);
+void     sagada_req_qcache_mark_ready(uint64_t req_h);
+void     sagada_req_qcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val);
+int64_t  sagada_req_qcache_count(uint64_t req_h);
+int64_t  sagada_req_qcache_count_for(uint64_t req_h, sagada_bytes_t key);
+bool     sagada_req_qcache_get_at(uint64_t req_h, sagada_bytes_t key, int64_t idx, gs_rref out);
+
+bool     sagada_req_fcache_ready(uint64_t req_h);
+void     sagada_req_fcache_mark_ready(uint64_t req_h);
+void     sagada_req_fcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val);
+bool     sagada_req_fcache_get(uint64_t req_h, sagada_bytes_t key, gs_rref out);
+
+bool     sagada_req_mcache_ready(uint64_t req_h);
+void     sagada_req_mcache_mark_ready(uint64_t req_h);
+void     sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_bytes_t filename,
+                                sagada_bytes_t ct, int64_t data_off, int64_t data_len);
+int64_t  sagada_req_mcache_count(uint64_t req_h);
+bool     sagada_req_mcache_name(uint64_t req_h, int64_t idx, gs_rref out);
+bool     sagada_req_mcache_filename(uint64_t req_h, int64_t idx, gs_rref out);
+bool     sagada_req_mcache_ct(uint64_t req_h, int64_t idx, gs_rref out);
+bool     sagada_req_mcache_data(uint64_t req_h, int64_t idx, gs_rref out);
 
 /* Request metadata getters */
 int64_t  sagada_req_method(uint64_t req_h);
@@ -248,6 +270,9 @@ uint64_t sagada_router_layer_param_u64(uint64_t router_h, int64_t route_id, int6
 bool     sagada_router_layer_param_bool(uint64_t router_h, int64_t route_id, int64_t idx);
 void     sagada_router_layer_param_str(uint64_t router_h, int64_t route_id, int64_t idx,
                                        int64_t slot, gs_rref out);
+int64_t  sagada_router_layer_snapshot(uint64_t router_h, int64_t route_id, int64_t idx,
+                                      int64_t *i64_out, uint64_t *u64_out, bool *bool_out,
+                                      gs_rref s1_out, gs_rref s2_out, gs_rref s3_out, gs_rref s4_out);
 
 /* ==========================================================================
  * Thread-Safe StateStore, RateLimiter & ServerMetrics (src/sagada_state.c)
@@ -333,10 +358,12 @@ uint64_t sagada_bufbag_create(int64_t num_bufs, int64_t num_ints);
 void     sagada_bufbag_destroy(uint64_t bag_h);
 void     sagada_bufbag_clear(uint64_t bag_h, int64_t idx);
 int64_t  sagada_bufbag_len(uint64_t bag_h, int64_t idx);
-void     sagada_bufbag_append(uint64_t bag_h, int64_t idx, sagada_bytes_t data);
-void     sagada_bufbag_set(uint64_t bag_h, int64_t idx, sagada_bytes_t data);
+bool     sagada_bufbag_append(uint64_t bag_h, int64_t idx, sagada_bytes_t data);
+bool     sagada_bufbag_set(uint64_t bag_h, int64_t idx, sagada_bytes_t data);
 void     sagada_bufbag_consume(uint64_t bag_h, int64_t idx, int64_t n);
 void     sagada_bufbag_read(uint64_t bag_h, int64_t idx, gs_rref out);
+int64_t  sagada_bufbag_peek_byte(uint64_t bag_h, int64_t idx, int64_t rel_off);
+bool     sagada_bufbag_read_range(uint64_t bag_h, int64_t idx, int64_t rel_off, int64_t len, gs_rref out);
 int64_t  sagada_bufbag_get_i64(uint64_t bag_h, int64_t idx);
 void     sagada_bufbag_set_i64(uint64_t bag_h, int64_t idx, int64_t val);
 
@@ -345,7 +372,7 @@ void     sagada_bufbag_set_i64(uint64_t bag_h, int64_t idx, int64_t val);
  * Thin OpenSSL EVP Crypto & CSPRNG Shim (src/sagada_crypto_gzip.c)
  * ========================================================================== */
 
-void     sagada_random_bytes(int64_t n, gs_rref out);
+bool     sagada_random_bytes(int64_t n, gs_rref out);
 void     sagada_sha256(sagada_bytes_t data, gs_rref out);
 void     sagada_hmac_sha256(sagada_bytes_t key, sagada_bytes_t data, gs_rref out);
 bool     sagada_aead_seal(sagada_bytes_t key32, sagada_bytes_t nonce12,

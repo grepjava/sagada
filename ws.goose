@@ -24,16 +24,20 @@ const WS_ERROR: i64       = -1;
 const WS_EOF: i64         = -2;
 
 // BufBag slot indices for cross-yield decoder state:
-//   buf 0 = rx (incoming wire bytes)
+//   buf 0 = rx (incoming wire bytes, O(1) read-offset consumed in-place)
 //   buf 1 = frag (in-progress fragmented data message)
 //   buf 2 = last_payload (payload of most recently decoded message)
 //   int 0 = frag_opcode (0 if not inside a fragmented message)
 //   int 1 = max_msg_bytes
+//   int 2 = require_mask (1 for server decoders per RFC 6455 §5.1, 0 for client decoders)
+//   int 3 = sticky_err (1 if a buffer allocation/append failed)
 const WS_BAG_RX: i64       = 0;
 const WS_BAG_FRAG: i64     = 1;
 const WS_BAG_PAYLOAD: i64  = 2;
 const WS_INT_FRAG_OP: i64  = 0;
 const WS_INT_MAX_MSG: i64  = 1;
+const WS_INT_REQ_MASK: i64 = 2;
+const WS_INT_ERR: i64      = 3;
 
 // ============================================================================
 // Self-Contained SHA-1 (RFC 3174 / RFC 6455 §4.2.2)
@@ -145,6 +149,80 @@ fn sagada_ws_accept_key(client_key: const u8[:], out: u8[>..]&) {
 }
 
 // ============================================================================
+// RFC 3629 Strict UTF-8 & RFC 6455 §7.4 Close Code Validators
+// ============================================================================
+
+fn ws_is_valid_utf8(s: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < s.len {
+        let b0 = s[i];
+        if b0 < 0x80 {
+            i += 1;
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= s.len { return false; }
+            let b1 = s[i + 1];
+            if b1 < 0x80 || b1 > 0xBF { return false; }
+            i += 2;
+        } else if b0 == 0xE0 {
+            if i + 2 >= s.len { return false; }
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            if b1 < 0xA0 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF { return false; }
+            i += 3;
+        } else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+            if i + 2 >= s.len { return false; }
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF { return false; }
+            i += 3;
+        } else if b0 == 0xED {
+            if i + 2 >= s.len { return false; }
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            if b1 < 0x80 || b1 > 0x9F || b2 < 0x80 || b2 > 0xBF { return false; }
+            i += 3;
+        } else if b0 == 0xF0 {
+            if i + 3 >= s.len { return false; }
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            let b3 = s[i + 3];
+            if b1 < 0x90 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+                return false;
+            }
+            i += 4;
+        } else if b0 >= 0xF1 && b0 <= 0xF3 {
+            if i + 3 >= s.len { return false; }
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            let b3 = s[i + 3];
+            if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+                return false;
+            }
+            i += 4;
+        } else if b0 == 0xF4 {
+            if i + 3 >= s.len { return false; }
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            let b3 = s[i + 3];
+            if b1 < 0x80 || b1 > 0x8F || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+                return false;
+            }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn ws_is_valid_close_code(code: i64) -> bool {
+    if code >= 1000 && code <= 1003 { return true; }
+    if code >= 1007 && code <= 1014 { return true; }
+    if code >= 3000 && code <= 4999 { return true; }
+    return false;
+}
+
+// ============================================================================
 // Pure-Goose RFC 6455 Frame Encoder
 // ============================================================================
 
@@ -208,16 +286,28 @@ fn sagada_ws_encode_close(code: i64, reason: const u8[:],
 }
 
 // ============================================================================
-// Pure-Goose Incremental RFC 6455 Frame Decoder (backed by BufBag)
+// Pure-Goose Incremental RFC 6455 Frame Decoder (O(1) In-Place Header Parse)
 // ============================================================================
 
-fn sagada_ws_decoder_create(max_message_bytes: i64) -> u64 {
-    let bag = sagada_bufbag_create(3, 2);
+fn ws_decoder_create_impl(max_message_bytes: i64, require_mask: i64) -> u64 {
+    let bag = sagada_bufbag_create(3, 4);
     if bag == 0 { return 0; }
     let limit = if max_message_bytes > 0 { max_message_bytes } else { 4 * 1024 * 1024 };
     sagada_bufbag_set_i64(bag, WS_INT_FRAG_OP, 0);
     sagada_bufbag_set_i64(bag, WS_INT_MAX_MSG, limit);
+    sagada_bufbag_set_i64(bag, WS_INT_REQ_MASK, require_mask);
+    sagada_bufbag_set_i64(bag, WS_INT_ERR, 0);
     return bag;
+}
+
+// Server-side decoder: enforces client->server frame masking per RFC 6455 §5.1.
+fn sagada_ws_decoder_create(max_message_bytes: i64) -> u64 {
+    return ws_decoder_create_impl(max_message_bytes, 1);
+}
+
+// Client-side decoder: accepts unmasked server->client frames per RFC 6455 §5.1.
+fn sagada_ws_decoder_create_client(max_message_bytes: i64) -> u64 {
+    return ws_decoder_create_impl(max_message_bytes, 0);
 }
 
 fn sagada_ws_decoder_destroy(dec_h: u64) {
@@ -228,91 +318,113 @@ fn sagada_ws_decoder_destroy(dec_h: u64) {
 
 fn sagada_ws_decoder_feed(dec_h: u64, data: const u8[:]) {
     if dec_h == 0 || data.len <= 0 { return; }
-    sagada_bufbag_append(dec_h, WS_BAG_RX, data);
+    if !sagada_bufbag_append(dec_h, WS_BAG_RX, data) {
+        sagada_bufbag_set_i64(dec_h, WS_INT_ERR, 1);
+    }
 }
 
 fn sagada_ws_decoder_next(dec_h: u64, payload_out: u8[>..]&, close_code_out: i64&) -> i64 {
     close_code_out = 1000;
     if dec_h == 0 { return WS_ERROR; }
-    let max_msg = sagada_bufbag_get_i64(dec_h, WS_INT_MAX_MSG);
+    if sagada_bufbag_get_i64(dec_h, WS_INT_ERR) != 0 { return WS_ERROR; }
 
-    var rx: u8[>..] = [];
-    sagada_bufbag_read(dec_h, WS_BAG_RX, rx);
-    var pos: i64 = 0;
+    let max_msg = sagada_bufbag_get_i64(dec_h, WS_INT_MAX_MSG);
+    let require_mask = sagada_bufbag_get_i64(dec_h, WS_INT_REQ_MASK) != 0;
 
     loop {
-        let avail = rx.len - pos;
+        let avail = sagada_bufbag_len(dec_h, WS_BAG_RX);
         if avail < 2 {
-            if pos > 0 { sagada_bufbag_consume(dec_h, WS_BAG_RX, pos); }
             return WS_WOULD_BLOCK;
         }
 
-        let b0 = rx[pos];
-        let b1 = rx[pos + 1];
+        let r0 = sagada_bufbag_peek_byte(dec_h, WS_BAG_RX, 0);
+        let r1 = sagada_bufbag_peek_byte(dec_h, WS_BAG_RX, 1);
+        if r0 < 0 || r1 < 0 { return WS_ERROR; }
+        let b0 = r0 as u8;
+        let b1 = r1 as u8;
+
         let fin = (b0 & 0x80) != 0;
         let rsv = b0 & 0x70;
         let opcode = (b0 & 0x0F) as i64;
         let masked = (b1 & 0x80) != 0;
         var plen: u64 = b1 & 0x7F;
-        if rsv != 0 {
-            if pos > 0 { sagada_bufbag_consume(dec_h, WS_BAG_RX, pos); }
+
+        if rsv != 0 { return WS_ERROR; }
+        if opcode != 0 && opcode != WS_TEXT && opcode != WS_BINARY &&
+           opcode != WS_CLOSE && opcode != WS_PING && opcode != WS_PONG {
             return WS_ERROR;
+        }
+        // RFC 6455 §5.1: server MUST reject unmasked frames from clients immediately.
+        if require_mask && !masked { return WS_ERROR; }
+
+        // RFC 6455 §5.5: control frames MUST NOT be fragmented and MUST have payload <= 125 bytes.
+        // Reject immediately on header bytes before waiting for any payload to buffer!
+        if opcode >= 8 {
+            if !fin || plen > 125 { return WS_ERROR; }
         }
 
         var hdr_len: i64 = 2;
         if plen == 126 {
-            if avail < 4 {
-                if pos > 0 { sagada_bufbag_consume(dec_h, WS_BAG_RX, pos); }
-                return WS_WOULD_BLOCK;
-            }
-            plen = ((rx[pos + 2] as u64) << 8) | rx[pos + 3];
+            if avail < 4 { return WS_WOULD_BLOCK; }
+            let e0 = sagada_bufbag_peek_byte(dec_h, WS_BAG_RX, 2);
+            let e1 = sagada_bufbag_peek_byte(dec_h, WS_BAG_RX, 3);
+            if e0 < 0 || e1 < 0 { return WS_ERROR; }
+            plen = ((e0 as u64) << 8) | (e1 as u64);
             hdr_len = 4;
         } else if plen == 127 {
-            if avail < 10 {
-                if pos > 0 { sagada_bufbag_consume(dec_h, WS_BAG_RX, pos); }
-                return WS_WOULD_BLOCK;
-            }
-            if (rx[pos + 2] & 0x80) != 0 {
-                if pos > 0 { sagada_bufbag_consume(dec_h, WS_BAG_RX, pos); }
-                return WS_ERROR;
-            }
+            if avail < 10 { return WS_WOULD_BLOCK; }
+            let msb = sagada_bufbag_peek_byte(dec_h, WS_BAG_RX, 2);
+            if msb < 0 || ((msb as u8) & 0x80) != 0 { return WS_ERROR; }
             plen = 0;
             var k: i64 = 0;
             while k < 8 {
-                plen = (plen << 8) | rx[pos + 2 + k];
+                let eb = sagada_bufbag_peek_byte(dec_h, WS_BAG_RX, 2 + k);
+                if eb < 0 { return WS_ERROR; }
+                plen = (plen << 8) | (eb as u64);
                 k += 1;
             }
             hdr_len = 10;
         }
 
-        if plen > (max_msg as u64) {
-            if pos > 0 { sagada_bufbag_consume(dec_h, WS_BAG_RX, pos); }
-            return WS_ERROR;
+        if plen > (max_msg as u64) { return WS_ERROR; }
+
+        // Early fragmentation state & aggregate size check before buffering payload.
+        if opcode < 8 {
+            let frag_op = sagada_bufbag_get_i64(dec_h, WS_INT_FRAG_OP);
+            if opcode == 0 {
+                if frag_op == 0 { return WS_ERROR; }
+                let cur_frag = sagada_bufbag_len(dec_h, WS_BAG_FRAG);
+                if cur_frag > max_msg || plen > ((max_msg - cur_frag) as u64) {
+                    return WS_ERROR;
+                }
+            } else {
+                if frag_op != 0 { return WS_ERROR; }
+            }
         }
 
         var mask: u8[4] = [0; 4];
         if masked {
-            if avail < hdr_len + 4 {
-                if pos > 0 { sagada_bufbag_consume(dec_h, WS_BAG_RX, pos); }
-                return WS_WOULD_BLOCK;
+            if avail < hdr_len + 4 { return WS_WOULD_BLOCK; }
+            var mk: i64 = 0;
+            while mk < 4 {
+                let mb = sagada_bufbag_peek_byte(dec_h, WS_BAG_RX, hdr_len + mk);
+                if mb < 0 { return WS_ERROR; }
+                mask[mk] = mb as u8;
+                mk += 1;
             }
-            mask[0] = rx[pos + hdr_len];
-            mask[1] = rx[pos + hdr_len + 1];
-            mask[2] = rx[pos + hdr_len + 2];
-            mask[3] = rx[pos + hdr_len + 3];
             hdr_len += 4;
         }
 
         if ((avail - hdr_len) as u64) < plen {
-            if pos > 0 { sagada_bufbag_consume(dec_h, WS_BAG_RX, pos); }
             return WS_WOULD_BLOCK;
         }
 
         let ilen = plen as i64;
         var frame: u8[>..] = [];
         if ilen > 0 {
-            let pstart = pos + hdr_len;
-            frame.append(rx[pstart..pstart + ilen]);
+            if !sagada_bufbag_read_range(dec_h, WS_BAG_RX, hdr_len, ilen, frame) {
+                return WS_ERROR;
+            }
             if masked {
                 var j: i64 = 0;
                 while j < ilen {
@@ -321,21 +433,29 @@ fn sagada_ws_decoder_next(dec_h: u64, payload_out: u8[>..]&, close_code_out: i64
                 }
             }
         }
-        pos += hdr_len + ilen;
+        sagada_bufbag_consume(dec_h, WS_BAG_RX, hdr_len + ilen);
 
         // Control frames (Close=8, Ping=9, Pong=10): may arrive interleaved with fragments.
         if opcode >= 8 {
-            sagada_bufbag_consume(dec_h, WS_BAG_RX, pos);
-            if !fin || ilen > 125 { return WS_ERROR; }
             if opcode == WS_CLOSE {
-                if frame.len >= 2 {
-                    close_code_out = ((frame[0] as i64) << 8) | frame[1];
-                    if frame.len > 2 {
-                        payload_out.append(frame[2..]);
-                    }
-                } else {
+                if frame.len == 0 {
                     close_code_out = 1005;
+                    return WS_CLOSE;
                 }
+                if frame.len == 1 {
+                    return WS_ERROR;
+                }
+                let code = ((frame[0] as i64) << 8) | frame[1];
+                if !ws_is_valid_close_code(code) {
+                    return WS_ERROR;
+                }
+                if frame.len > 2 {
+                    if !ws_is_valid_utf8(frame[2..]) {
+                        return WS_ERROR;
+                    }
+                    payload_out.append(frame[2..]);
+                }
+                close_code_out = code;
                 return WS_CLOSE;
             }
             if opcode == WS_PING || opcode == WS_PONG {
@@ -348,38 +468,32 @@ fn sagada_ws_decoder_next(dec_h: u64, payload_out: u8[>..]&, close_code_out: i64
         // Data frames (0=Continuation, 1=Text, 2=Binary).
         let frag_op = sagada_bufbag_get_i64(dec_h, WS_INT_FRAG_OP);
         if opcode == 0 {
-            if frag_op == 0 {
-                sagada_bufbag_consume(dec_h, WS_BAG_RX, pos);
+            if !sagada_bufbag_append(dec_h, WS_BAG_FRAG, frame[..]) {
                 return WS_ERROR;
             }
-            let cur_frag_len = sagada_bufbag_len(dec_h, WS_BAG_FRAG);
-            if cur_frag_len + frame.len > max_msg {
-                sagada_bufbag_consume(dec_h, WS_BAG_RX, pos);
-                return WS_ERROR;
-            }
-            sagada_bufbag_append(dec_h, WS_BAG_FRAG, frame[..]);
             if fin {
-                sagada_bufbag_consume(dec_h, WS_BAG_RX, pos);
-                sagada_bufbag_read(dec_h, WS_BAG_FRAG, payload_out);
+                var msg: u8[>..] = [];
+                sagada_bufbag_read(dec_h, WS_BAG_FRAG, msg);
                 sagada_bufbag_clear(dec_h, WS_BAG_FRAG);
                 sagada_bufbag_set_i64(dec_h, WS_INT_FRAG_OP, 0);
+                if frag_op == WS_TEXT && !ws_is_valid_utf8(msg[..]) {
+                    return WS_ERROR;
+                }
+                payload_out.append(msg[..]);
                 return frag_op;
             }
-        } else if opcode == WS_TEXT || opcode == WS_BINARY {
-            if frag_op != 0 {
-                sagada_bufbag_consume(dec_h, WS_BAG_RX, pos);
-                return WS_ERROR;
-            }
+        } else {
             if fin {
-                sagada_bufbag_consume(dec_h, WS_BAG_RX, pos);
+                if opcode == WS_TEXT && !ws_is_valid_utf8(frame[..]) {
+                    return WS_ERROR;
+                }
                 payload_out.append(frame[..]);
                 return opcode;
             }
             sagada_bufbag_set_i64(dec_h, WS_INT_FRAG_OP, opcode);
-            sagada_bufbag_set(dec_h, WS_BAG_FRAG, frame[..]);
-        } else {
-            sagada_bufbag_consume(dec_h, WS_BAG_RX, pos);
-            return WS_ERROR;
+            if !sagada_bufbag_set(dec_h, WS_BAG_FRAG, frame[..]) {
+                return WS_ERROR;
+            }
         }
     }
 }
@@ -389,7 +503,9 @@ fn sagada_ws_decoder_poll(dec_h: u64, close_code_out: i64&, len_out: i64&) -> i6
     if dec_h == 0 { return WS_ERROR; }
     var payload: u8[>..] = [];
     let kind = sagada_ws_decoder_next(dec_h, payload, close_code_out);
-    sagada_bufbag_set(dec_h, WS_BAG_PAYLOAD, payload[..]);
+    if !sagada_bufbag_set(dec_h, WS_BAG_PAYLOAD, payload[..]) {
+        return WS_ERROR;
+    }
     len_out = payload.len;
     return kind;
 }

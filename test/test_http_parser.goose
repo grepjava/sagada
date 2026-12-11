@@ -208,5 +208,109 @@ fn main() {
         sagada::request_destroy(req);
     }
 
+
+    // 7. HTTP/1.1 request smuggling hardening (CL+TE, invalid TE, signed CL, bare LF)
+    {
+        let req = sagada::request_new();
+        // Content-Length + Transfer-Encoding together -> 400
+        assert(sagada::sagada_req_parse_head(req.handle,
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            100, 65536, 8192) == -400);
+        // Transfer-Encoding: gzip (non-chunked) -> 400
+        assert(sagada::sagada_req_parse_head(req.handle,
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+            100, 65536, 8192) == -400);
+        // Transfer-Encoding: chunked, gzip -> 400
+        assert(sagada::sagada_req_parse_head(req.handle,
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+            100, 65536, 8192) == -400);
+        // Duplicate Transfer-Encoding: chunked -> 400
+        assert(sagada::sagada_req_parse_head(req.handle,
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            100, 65536, 8192) == -400);
+        // Content-Length with leading + or - or junk -> 400
+        assert(sagada::sagada_req_parse_head(req.handle,
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n",
+            100, 65536, 8192) == -400);
+        assert(sagada::sagada_req_parse_head(req.handle,
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n",
+            100, 65536, 8192) == -400);
+        assert(sagada::sagada_req_parse_head(req.handle,
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5x\r\n\r\n",
+            100, 65536, 8192) == -400);
+        // Bare-LF request line & bare-LF header line -> 400
+        assert(sagada::sagada_req_parse_head(req.handle,
+            "GET / HTTP/1.1\nHost: a\r\n\r\n",
+            100, 65536, 8192) == -400);
+        assert(sagada::sagada_req_parse_head(req.handle,
+            "GET / HTTP/1.1\r\nHost: a\n\r\n",
+            100, 65536, 8192) == -400);
+        // Bare-LF in feed_head_line -> -400
+        sagada::sagada_req_reset(req.handle);
+        assert(sagada::sagada_req_feed_head_line(req.handle, "GET / HTTP/1.1\n", 100, 65536, 8192) == -400);
+
+        // Bare-LF in chunked framing -> -400
+        sagada::sagada_req_reset(req.handle);
+        let chead = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert(sagada::sagada_req_parse_head(req.handle, chead, 100, 65536, 8192) == chead.len);
+        var cc: i64 = 0;
+        assert(sagada::sagada_req_feed_chunked(req.handle, "5\nhello\r\n0\r\n\r\n", 1024, cc) == -400);
+
+        // Chunk-size near INT64_MAX overflow check -> -413 (no signed addition overflow!)
+        sagada::sagada_req_reset(req.handle);
+        assert(sagada::sagada_req_parse_head(req.handle, chead, 100, 65536, 8192) == chead.len);
+        assert(sagada::sagada_req_append_body(req.handle, "abcd", 1024) == 4);
+        assert(sagada::sagada_req_feed_chunked(req.handle, "7fffffffffffffff\r\n", 1024, cc) == -413);
+
+        sagada::request_destroy(req);
+    }
+
+    // 8. Parse-once multipart/form/query cache consistency & reset invalidation
+    {
+        var mp: u8[>..] = [];
+        for i in 200 {
+            mp.append("--b\r\nContent-Disposition: form-data; name=\"p");
+            format(mp, i);
+            mp.append("\"\r\n\r\nval");
+            format(mp, i);
+            mp.append("\r\n");
+        }
+        mp.append("--b--\r\n");
+        let req = sagada::test_req_new(sagada::METHOD_POST, "/mp?k=v1&k=v2", mp[..]);
+        sagada::test_req_header(req, "Content-Type", "multipart/form-data; boundary=b");
+        let ctx = sagada::Context {
+            req: req,
+            router: sagada::Router { .. },
+            state: sagada::StateStore { .. },
+            metrics: sagada::ServerMetrics { .. },
+            crt: baguio::CoroRuntime { .. },
+            stream: baguio::IoReg { .. },
+            reader: baguio::BufReader { io: baguio::IoReg { .. }, handle: 0 },
+            writer: baguio::BufWriter { io: baguio::IoReg { .. }, handle: 0 },
+            cancel: baguio::CancellationToken { .. },
+            ..
+        };
+        assert(sagada::multipart_count(ctx) == 200);
+        for i in 200 {
+            let nm, nok = sagada::multipart_name(ctx, i);
+            let dt, dok = sagada::multipart_data(ctx, i);
+            assert(nok && dok);
+            if i == 0   { assert(nm[..] == "p0" && dt[..] == "val0"); }
+            if i == 199 { assert(nm[..] == "p199" && dt[..] == "val199"); }
+        }
+        let qv, qok = sagada::query_param(ctx, "k");
+        assert(qok && qv[..] == "v1" && sagada::query_param_count(ctx, "k") == 2);
+
+        // Reset invalidates cached query/form/multipart entries
+        sagada::sagada_req_reset(req.handle);
+        sagada::sagada_req_init_direct(req.handle, sagada::METHOD_POST, "/mp?k=fresh", "a=1&b=2");
+        let qv2, qok2 = sagada::query_param(ctx, "k");
+        assert(qok2 && qv2[..] == "fresh" && sagada::query_param_count(ctx, "k") == 1);
+        let fv, fok = sagada::form_param(ctx, "b");
+        assert(fok && fv[..] == "2");
+        assert(sagada::multipart_count(ctx) == 0);
+        sagada::request_destroy(req);
+    }
+
     print("test_http_parser: ALL PASSED!\n");
 }

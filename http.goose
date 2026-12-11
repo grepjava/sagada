@@ -1,6 +1,6 @@
 // sagada/http.goose — Core HTTP types, constants, Request/Response/Context handles,
-// pure-Goose HTTP/1.1 request/chunked parser, query/form/cookie/multipart extractors,
-// URL/Base64/ASCII codecs, and HTTP/1.1 response wire serializer.
+// pure-Goose HTTP/1.1 request/chunked parser, parse-once cached query/form/multipart
+// extractors, URL/Base64/ASCII codecs, and HTTP/1.1 response wire serializer.
 namespace sagada;
 
 import std;
@@ -141,6 +141,28 @@ extern fn sagada_req_head_acc_clear(req_h: u64);
 extern fn sagada_req_chk_get(req_h: u64, state_out: i64&, rem_out: i64&, line_out: u8[>..]&);
 extern fn sagada_req_chk_set(req_h: u64, state: i64, rem: i64, line: const u8[:]);
 
+extern fn sagada_req_qcache_ready(req_h: u64) -> bool;
+extern fn sagada_req_qcache_mark_ready(req_h: u64);
+extern fn sagada_req_qcache_push(req_h: u64, key: const u8[:], val: const u8[:]);
+extern fn sagada_req_qcache_count(req_h: u64) -> i64;
+extern fn sagada_req_qcache_count_for(req_h: u64, key: const u8[:]) -> i64;
+extern fn sagada_req_qcache_get_at(req_h: u64, key: const u8[:], idx: i64, out: u8[>..]&) -> bool;
+
+extern fn sagada_req_fcache_ready(req_h: u64) -> bool;
+extern fn sagada_req_fcache_mark_ready(req_h: u64);
+extern fn sagada_req_fcache_push(req_h: u64, key: const u8[:], val: const u8[:]);
+extern fn sagada_req_fcache_get(req_h: u64, key: const u8[:], out: u8[>..]&) -> bool;
+
+extern fn sagada_req_mcache_ready(req_h: u64) -> bool;
+extern fn sagada_req_mcache_mark_ready(req_h: u64);
+extern fn sagada_req_mcache_push(req_h: u64, name: const u8[:], filename: const u8[:],
+                                 ct: const u8[:], data_off: i64, data_len: i64);
+extern fn sagada_req_mcache_count(req_h: u64) -> i64;
+extern fn sagada_req_mcache_name(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
+extern fn sagada_req_mcache_filename(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
+extern fn sagada_req_mcache_ct(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
+extern fn sagada_req_mcache_data(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
+
 extern fn sagada_req_method(req_h: u64) -> i64;
 extern fn sagada_req_http_minor(req_h: u64) -> i64;
 extern fn sagada_req_proto(req_h: u64) -> i64;
@@ -275,6 +297,47 @@ fn http_contains_token_ci(val: const u8[:], tok: const u8[:]) -> bool {
         if sagada_ascii_ieq(val[start..end], tok) { return true; }
     }
     return false;
+}
+
+// Strict RFC 9110 §8.6 Content-Length parser: 1*DIGIT only (rejects '+5', '-1', spaces, overflow).
+fn http_parse_strict_cl(s: const u8[:], out_val: i64&) -> bool {
+    if s.len == 0 { return false; }
+    let max_i64: i64 = 9223372036854775807;
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < s.len {
+        let c = s[i];
+        if c < '0' || c > '9' { return false; }
+        let d = (c - '0') as i64;
+        if acc > (max_i64 - d) / 10 { return false; }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    out_val = acc;
+    return true;
+}
+
+// Strict RFC 9112 §6.3 Transfer-Encoding validator: only a single `chunked` token is supported.
+// Rejects `gzip`, `chunked, gzip`, `chunked, chunked`, empty, or any extra/unknown codings.
+fn http_validate_te_chunked_only(val: const u8[:]) -> bool {
+    var tokens: i64 = 0;
+    var i: i64 = 0;
+    while i < val.len {
+        while i < val.len && (val[i] == ' ' || val[i] == '\t') { i += 1; }
+        let start = i;
+        while i < val.len && val[i] != ',' { i += 1; }
+        var end = i;
+        while end > start && (val[end - 1] == ' ' || val[end - 1] == '\t') { end -= 1; }
+        if end <= start { return false; }
+        if !sagada_ascii_ieq(val[start..end], "chunked") { return false; }
+        tokens += 1;
+        if tokens > 1 { return false; }
+        if i < val.len && val[i] == ',' {
+            i += 1;
+            if i == val.len { return false; } // trailing comma
+        }
+    }
+    return tokens == 1;
 }
 
 fn sagada_method_parse(s: const u8[:]) -> i64 {
@@ -453,22 +516,21 @@ fn sagada_req_parse_head(req_h: u64, data: const u8[:],
     let max_header_bytes = if max_header_bytes_in > 0 { max_header_bytes_in } else { 65536 };
     let max_uri_bytes    = if max_uri_bytes_in > 0 { max_uri_bytes_in } else { 8192 };
 
-    // Locate end of header block ("\r\n\r\n" or "\n\n").
+    // Locate strict CRLF header block terminator ("\r\n\r\n") and reject bare LF / stray CR
+    // per RFC 9112 §2.2 (prevents HTTP/1.1 request smuggling).
     var head_end: i64 = -1;
-    var sep_len: i64  = 0;
     var i: i64 = 0;
     while i < data.len {
-        if i + 3 < data.len &&
-           data[i] == '\r' && data[i + 1] == '\n' &&
-           data[i + 2] == '\r' && data[i + 3] == '\n' {
-            head_end = i;
-            sep_len  = 4;
-            break;
-        }
-        if i + 1 < data.len && data[i] == '\n' && data[i + 1] == '\n' {
-            head_end = i;
-            sep_len  = 2;
-            break;
+        let c = data[i];
+        if c == '\n' {
+            if i == 0 || data[i - 1] != '\r' { return -400; }
+        } else if c == '\r' {
+            if i + 1 < data.len && data[i + 1] != '\n' { return -400; }
+            if i + 3 < data.len &&
+               data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
+                head_end = i;
+                break;
+            }
         }
         i += 1;
     }
@@ -476,16 +538,19 @@ fn sagada_req_parse_head(req_h: u64, data: const u8[:],
         if data.len > max_header_bytes { return -431; }
         return 0;
     }
-    let total_head = head_end + sep_len;
+    let total_head = head_end + 4;
     if total_head > max_header_bytes { return -431; }
 
     sagada_req_reset(req_h);
 
-    // Parse request line: METHOD SP TARGET SP HTTP/1.x
+    // Parse request line: METHOD SP TARGET SP HTTP/1.x (strict CRLF delimited)
     var line_end: i64 = 0;
     while line_end < head_end && data[line_end] != '\n' { line_end += 1; }
     var rline_len = line_end;
-    if rline_len > 0 && data[rline_len - 1] == '\r' { rline_len -= 1; }
+    if line_end < head_end {
+        if rline_len == 0 || data[rline_len - 1] != '\r' { return -400; }
+        rline_len -= 1;
+    }
     if rline_len <= 0 { return -400; }
 
     var sp1: i64 = -1;
@@ -526,6 +591,7 @@ fn sagada_req_parse_head(req_h: u64, data: const u8[:],
     var pos = line_end + 1;
     var has_cl = false;
     var cl_val: i64 = 0;
+    var has_te = false;
     var is_chunked = false;
     var expect_continue = false;
     var hdr_count: i64 = 0;
@@ -534,7 +600,10 @@ fn sagada_req_parse_head(req_h: u64, data: const u8[:],
         var nl = pos;
         while nl < head_end && data[nl] != '\n' { nl += 1; }
         var lend = nl;
-        if lend > pos && data[lend - 1] == '\r' { lend -= 1; }
+        if nl < head_end {
+            if lend <= pos || data[lend - 1] != '\r' { return -400; }
+            lend -= 1;
+        }
         if lend == pos {
             pos = nl + 1;
             continue;
@@ -567,14 +636,14 @@ fn sagada_req_parse_head(req_h: u64, data: const u8[:],
 
         if sagada_ascii_ieq(k, "content-length") {
             var parsed: i64 = 0;
-            if !sagada_parse_i64(v, parsed) || parsed < 0 { return -400; }
+            if !http_parse_strict_cl(v, parsed) { return -400; }
             if has_cl && parsed != cl_val { return -400; }
             has_cl = true;
             cl_val = parsed;
         } else if sagada_ascii_ieq(k, "transfer-encoding") {
-            if http_contains_token_ci(v, "chunked") {
-                is_chunked = true;
-            }
+            if has_te || !http_validate_te_chunked_only(v) { return -400; }
+            has_te = true;
+            is_chunked = true;
         } else if sagada_ascii_ieq(k, "connection") {
             if http_contains_token_ci(v, "close") {
                 keep_alive = false;
@@ -589,6 +658,9 @@ fn sagada_req_parse_head(req_h: u64, data: const u8[:],
         pos = nl + 1;
     }
 
+    // RFC 9112 §6.3: reject messages containing both Content-Length and Transfer-Encoding.
+    if has_cl && has_te { return -400; }
+
     let content_length = if is_chunked { -1 } else if has_cl { cl_val } else { 0 };
     sagada_req_set_head_meta(req_h, method, http_minor, keep_alive, is_chunked,
                              expect_continue, content_length, target);
@@ -599,12 +671,16 @@ fn sagada_req_feed_head_line(req_h: u64, line: const u8[:],
                              max_headers: i64, max_header_bytes_in: i64,
                              max_uri_bytes: i64) -> i64 {
     if req_h == 0 { return -400; }
+    // Strict CRLF line ending check (reject bare-LF request lines/headers).
+    if line.len < 2 || line[line.len - 2] != '\r' || line[line.len - 1] != '\n' {
+        sagada_req_head_acc_clear(req_h);
+        return -400;
+    }
     let max_header_bytes = if max_header_bytes_in > 0 { max_header_bytes_in } else { 65536 };
     let acc_rc = sagada_req_head_acc_append(req_h, line, max_header_bytes);
     if acc_rc < 0 { return acc_rc; }
 
-    let is_blank = (line.len == 1 && line[0] == '\n') ||
-                   (line.len == 2 && line[0] == '\r' && line[1] == '\n');
+    let is_blank = line.len == 2 && line[0] == '\r' && line[1] == '\n';
     if !is_blank { return 0; }
 
     var copy: u8[>..] = [];
@@ -636,8 +712,21 @@ fn sagada_req_feed_chunked(req_h: u64, data: const u8[:],
         if state == HTTP_CHK_SIZE {
             i += 1;
             if c == '\n' {
-                var llen = line.len;
-                if llen > 0 && line[llen - 1] == '\r' { llen -= 1; }
+                if line.len == 0 || line[line.len - 1] != '\r' {
+                    sagada_req_chk_set(req_h, state, rem, line[..]);
+                    consumed_out = i;
+                    return -400;
+                }
+                let llen = line.len - 1;
+                var cr_chk: i64 = 0;
+                while cr_chk < llen {
+                    if line[cr_chk] == '\r' {
+                        sagada_req_chk_set(req_h, state, rem, line[..]);
+                        consumed_out = i;
+                        return -400;
+                    }
+                    cr_chk += 1;
+                }
                 var sz: i64 = 0;
                 var digits: i64 = 0;
                 var k: i64 = 0;
@@ -668,7 +757,9 @@ fn sagada_req_feed_chunked(req_h: u64, data: const u8[:],
                 if sz == 0 {
                     state = HTTP_CHK_TRAILERS;
                 } else {
-                    if max_body_bytes > 0 && sagada_req_body_len(req_h) + sz > max_body_bytes {
+                    let cur_body = sagada_req_body_len(req_h);
+                    if max_body_bytes > 0 &&
+                       (cur_body > max_body_bytes || sz > max_body_bytes - cur_body) {
                         sagada_req_chk_set(req_h, state, rem, line[..]);
                         consumed_out = i;
                         return -413;
@@ -702,8 +793,6 @@ fn sagada_req_feed_chunked(req_h: u64, data: const u8[:],
             i += 1;
             if c == '\r' {
                 state = HTTP_CHK_DATA_LF;
-            } else if c == '\n' {
-                state = HTTP_CHK_SIZE;
             } else {
                 sagada_req_chk_set(req_h, state, rem, line[..]);
                 consumed_out = i;
@@ -720,8 +809,12 @@ fn sagada_req_feed_chunked(req_h: u64, data: const u8[:],
         } else if state == HTTP_CHK_TRAILERS {
             i += 1;
             if c == '\n' {
-                var llen = line.len;
-                if llen > 0 && line[llen - 1] == '\r' { llen -= 1; }
+                if line.len == 0 || line[line.len - 1] != '\r' {
+                    sagada_req_chk_set(req_h, state, rem, line[..]);
+                    consumed_out = i;
+                    return -400;
+                }
+                let llen = line.len - 1;
                 line.resize(0);
                 if llen == 0 {
                     state = HTTP_CHK_DONE;
@@ -744,24 +837,16 @@ fn sagada_req_feed_chunked(req_h: u64, data: const u8[:],
 }
 
 // ============================================================================
-// Pure-Goose Query, Form, Cookie & Multipart Parsers
+// Pure-Goose Parse-Once Cached Query, Form, Cookie & Multipart Parsers
 // ============================================================================
 
-fn http_urlencoded_count(src: const u8[:]) -> i64 {
-    var count: i64 = 0;
-    var i: i64 = 0;
-    while i < src.len {
-        var amp = i;
-        while amp < src.len && src[amp] != '&' { amp += 1; }
-        if amp > i { count += 1; }
-        i = amp + 1;
-    }
-    return count;
-}
-
-fn http_urlencoded_count_for(src: const u8[:], key: const u8[:]) -> i64 {
-    var count: i64 = 0;
+fn http_ensure_query_cache(req_h: u64) {
+    if req_h == 0 || sagada_req_qcache_ready(req_h) { return; }
+    var rq: u8[>..] = [];
+    sagada_req_raw_query(req_h, rq);
+    let src = rq[..];
     var dk: u8[>..] = [];
+    var dv: u8[>..] = [];
     var i: i64 = 0;
     while i < src.len {
         var amp = i;
@@ -774,22 +859,27 @@ fn http_urlencoded_count_for(src: const u8[:], key: const u8[:]) -> i64 {
                 k += 1;
             }
             dk.resize(0);
+            dv.resize(0);
             if eq >= 0 {
                 sagada_url_decode(src[i..eq], true, dk);
+                sagada_url_decode(src[eq + 1..amp], true, dv);
             } else {
                 sagada_url_decode(src[i..amp], true, dk);
             }
-            if dk[..] == key { count += 1; }
+            sagada_req_qcache_push(req_h, dk[..], dv[..]);
         }
         i = amp + 1;
     }
-    return count;
+    sagada_req_qcache_mark_ready(req_h);
 }
 
-fn http_urlencoded_get_at(src: const u8[:], key: const u8[:], idx: i64, out: u8[>..]&) -> bool {
-    if idx < 0 { return false; }
-    var seen: i64 = 0;
+fn http_ensure_form_cache(req_h: u64) {
+    if req_h == 0 || sagada_req_fcache_ready(req_h) { return; }
+    var body: u8[>..] = [];
+    sagada_req_body(req_h, body);
+    let src = body[..];
     var dk: u8[>..] = [];
+    var dv: u8[>..] = [];
     var i: i64 = 0;
     while i < src.len {
         var amp = i;
@@ -802,59 +892,48 @@ fn http_urlencoded_get_at(src: const u8[:], key: const u8[:], idx: i64, out: u8[
                 k += 1;
             }
             dk.resize(0);
+            dv.resize(0);
             if eq >= 0 {
                 sagada_url_decode(src[i..eq], true, dk);
+                sagada_url_decode(src[eq + 1..amp], true, dv);
             } else {
                 sagada_url_decode(src[i..amp], true, dk);
             }
-            if dk[..] == key {
-                if seen == idx {
-                    if eq >= 0 {
-                        sagada_url_decode(src[eq + 1..amp], true, out);
-                    }
-                    return true;
-                }
-                seen += 1;
-            }
+            sagada_req_fcache_push(req_h, dk[..], dv[..]);
         }
         i = amp + 1;
     }
-    return false;
+    sagada_req_fcache_mark_ready(req_h);
 }
 
 fn sagada_req_query_count(req_h: u64) -> i64 {
     if req_h == 0 { return 0; }
-    var rq: u8[>..] = [];
-    sagada_req_raw_query(req_h, rq);
-    return http_urlencoded_count(rq[..]);
+    http_ensure_query_cache(req_h);
+    return sagada_req_qcache_count(req_h);
 }
 
 fn sagada_req_query_get(req_h: u64, key: const u8[:], out: u8[>..]&) -> bool {
     if req_h == 0 { return false; }
-    var rq: u8[>..] = [];
-    sagada_req_raw_query(req_h, rq);
-    return http_urlencoded_get_at(rq[..], key, 0, out);
+    http_ensure_query_cache(req_h);
+    return sagada_req_qcache_get_at(req_h, key, 0, out);
 }
 
 fn sagada_req_query_count_for(req_h: u64, key: const u8[:]) -> i64 {
     if req_h == 0 { return 0; }
-    var rq: u8[>..] = [];
-    sagada_req_raw_query(req_h, rq);
-    return http_urlencoded_count_for(rq[..], key);
+    http_ensure_query_cache(req_h);
+    return sagada_req_qcache_count_for(req_h, key);
 }
 
 fn sagada_req_query_get_at(req_h: u64, key: const u8[:], idx: i64, out: u8[>..]&) -> bool {
     if req_h == 0 { return false; }
-    var rq: u8[>..] = [];
-    sagada_req_raw_query(req_h, rq);
-    return http_urlencoded_get_at(rq[..], key, idx, out);
+    http_ensure_query_cache(req_h);
+    return sagada_req_qcache_get_at(req_h, key, idx, out);
 }
 
 fn sagada_req_form_get(req_h: u64, key: const u8[:], out: u8[>..]&) -> bool {
     if req_h == 0 { return false; }
-    var body: u8[>..] = [];
-    sagada_req_body(req_h, body);
-    return http_urlencoded_get_at(body[..], key, 0, out);
+    http_ensure_form_cache(req_h);
+    return sagada_req_fcache_get(req_h, key, out);
 }
 
 fn sagada_req_cookie_get(req_h: u64, name: const u8[:], out: u8[>..]&) -> bool {
@@ -901,7 +980,7 @@ fn sagada_req_cookie_get(req_h: u64, name: const u8[:], out: u8[>..]&) -> bool {
     return false;
 }
 
-// Multipart (multipart/form-data) helpers
+// Multipart (multipart/form-data) single-pass cached parser
 fn http_find_bytes(hay: const u8[:], start: i64, needle: const u8[:]) -> i64 {
     if needle.len <= 0 || start < 0 || start + needle.len > hay.len { return -1; }
     let last = hay.len - needle.len;
@@ -944,14 +1023,18 @@ fn http_extract_quoted_param(s: const u8[:], param: const u8[:], out: u8[>..]&) 
     return false;
 }
 
-// Extract field `field_kind` (0=count, 1=name, 2=filename, 3=content_type, 4=data) for part `target_idx`.
-// When field_kind == 0, returns total part count (>= 0). Otherwise returns 1 if found/non-empty (for 2/3) or 0.
-fn http_multipart_query(req_h: u64, target_idx: i64, field_kind: i64, out: u8[>..]&) -> i64 {
-    if req_h == 0 { return 0; }
+fn http_ensure_multipart_cache(req_h: u64) {
+    if req_h == 0 || sagada_req_mcache_ready(req_h) { return; }
     var ct: u8[>..] = [];
-    if !sagada_req_header_get(req_h, "content-type", ct) { return 0; }
+    if !sagada_req_header_get(req_h, "content-type", ct) {
+        sagada_req_mcache_mark_ready(req_h);
+        return;
+    }
     var bnd: u8[>..] = [];
-    if !http_extract_quoted_param(ct[..], "boundary", bnd) || bnd.len == 0 { return 0; }
+    if !http_extract_quoted_param(ct[..], "boundary", bnd) || bnd.len == 0 {
+        sagada_req_mcache_mark_ready(req_h);
+        return;
+    }
 
     var delim: u8[>..] = [];
     delim.append("--");
@@ -961,7 +1044,10 @@ fn http_multipart_query(req_h: u64, target_idx: i64, field_kind: i64, out: u8[>.
     sagada_req_body(req_h, body_buf);
     let body = body_buf[..];
 
-    var count: i64 = 0;
+    var pname: u8[>..] = [];
+    var pfile: u8[>..] = [];
+    var pct: u8[>..] = [];
+
     var pos = http_find_bytes(body, 0, delim[..]);
     while pos >= 0 {
         pos += delim.len;
@@ -994,82 +1080,79 @@ fn http_multipart_query(req_h: u64, target_idx: i64, field_kind: i64, out: u8[>.
             k += 1;
         }
         if hsep >= 0 {
-            if field_kind != 0 && count == target_idx {
-                if field_kind == 4 {
-                    let dstart = hsep + hsep_len;
-                    if part_end > dstart {
-                        out.append(body[dstart..part_end]);
-                    }
-                    return 1;
+            pname.resize(0);
+            pfile.resize(0);
+            pct.resize(0);
+            var hp = pos;
+            while hp < hsep {
+                var nl = hp;
+                while nl < hsep && body[nl] != '\n' { nl += 1; }
+                var le = nl;
+                if le > hp && body[le - 1] == '\r' { le -= 1; }
+                var col: i64 = -1;
+                var c = hp;
+                while c < le {
+                    if body[c] == ':' { col = c; break; }
+                    c += 1;
                 }
-                var hp = pos;
-                var found_val: u8[>..] = [];
-                while hp < hsep {
-                    var nl = hp;
-                    while nl < hsep && body[nl] != '\n' { nl += 1; }
-                    var le = nl;
-                    if le > hp && body[le - 1] == '\r' { le -= 1; }
-                    var col: i64 = -1;
-                    var c = hp;
-                    while c < le {
-                        if body[c] == ':' { col = c; break; }
-                        c += 1;
+                if col > hp {
+                    let hk = body[hp..col];
+                    var vs = col + 1;
+                    while vs < le && (body[vs] == ' ' || body[vs] == '\t') { vs += 1; }
+                    let hv = body[vs..le];
+                    if sagada_ascii_ieq(hk, "content-disposition") {
+                        pname.resize(0);
+                        let _ = http_extract_quoted_param(hv, "name", pname);
+                        pfile.resize(0);
+                        let _ = http_extract_quoted_param(hv, "filename", pfile);
+                    } else if sagada_ascii_ieq(hk, "content-type") {
+                        pct.resize(0);
+                        pct.append(hv);
                     }
-                    if col > hp {
-                        let hk = body[hp..col];
-                        var vs = col + 1;
-                        while vs < le && (body[vs] == ' ' || body[vs] == '\t') { vs += 1; }
-                        let hv = body[vs..le];
-                        if sagada_ascii_ieq(hk, "content-disposition") {
-                            if field_kind == 1 {
-                                found_val.resize(0);
-                                let _ = http_extract_quoted_param(hv, "name", found_val);
-                            } else if field_kind == 2 {
-                                found_val.resize(0);
-                                let _ = http_extract_quoted_param(hv, "filename", found_val);
-                            }
-                        } else if sagada_ascii_ieq(hk, "content-type") && field_kind == 3 {
-                            found_val.resize(0);
-                            found_val.append(hv);
-                        }
-                    }
-                    hp = nl + 1;
                 }
-                out.append(found_val[..]);
-                if field_kind == 1 { return 1; }
-                return if found_val.len > 0 { 1 } else { 0 };
+                hp = nl + 1;
             }
-            count += 1;
+            let dstart = hsep + hsep_len;
+            let dlen = if part_end > dstart { part_end - dstart } else { 0 };
+            sagada_req_mcache_push(req_h, pname[..], pfile[..], pct[..], dstart, dlen);
         }
         pos = next;
     }
-    if field_kind == 0 { return count; }
-    return 0;
+    sagada_req_mcache_mark_ready(req_h);
 }
 
 fn sagada_req_multipart_count(req_h: u64) -> i64 {
-    var dummy: u8[>..] = [];
-    return http_multipart_query(req_h, 0, 0, dummy);
+    if req_h == 0 { return 0; }
+    http_ensure_multipart_cache(req_h);
+    return sagada_req_mcache_count(req_h);
 }
 
 fn sagada_req_multipart_name(req_h: u64, idx: i64, out: u8[>..]&) -> bool {
-    if idx < 0 { return false; }
-    return http_multipart_query(req_h, idx, 1, out) != 0;
+    if req_h == 0 || idx < 0 { return false; }
+    http_ensure_multipart_cache(req_h);
+    return sagada_req_mcache_name(req_h, idx, out);
 }
 
 fn sagada_req_multipart_filename(req_h: u64, idx: i64, out: u8[>..]&) -> bool {
-    if idx < 0 { return false; }
-    return http_multipart_query(req_h, idx, 2, out) != 0;
+    if req_h == 0 || idx < 0 { return false; }
+    http_ensure_multipart_cache(req_h);
+    let before = out.len;
+    if !sagada_req_mcache_filename(req_h, idx, out) { return false; }
+    return out.len > before;
 }
 
 fn sagada_req_multipart_content_type(req_h: u64, idx: i64, out: u8[>..]&) -> bool {
-    if idx < 0 { return false; }
-    return http_multipart_query(req_h, idx, 3, out) != 0;
+    if req_h == 0 || idx < 0 { return false; }
+    http_ensure_multipart_cache(req_h);
+    let before = out.len;
+    if !sagada_req_mcache_ct(req_h, idx, out) { return false; }
+    return out.len > before;
 }
 
 fn sagada_req_multipart_data(req_h: u64, idx: i64, out: u8[>..]&) -> bool {
-    if idx < 0 { return false; }
-    return http_multipart_query(req_h, idx, 4, out) != 0;
+    if req_h == 0 || idx < 0 { return false; }
+    http_ensure_multipart_cache(req_h);
+    return sagada_req_mcache_data(req_h, idx, out);
 }
 
 // ============================================================================

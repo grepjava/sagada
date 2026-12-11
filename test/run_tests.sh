@@ -39,9 +39,10 @@ TESTS=(
     test/test_http3.goose
     test/test_webtransport.goose
     test/test_observability.goose
+    test/test_typed_json.goose
 )
 
-TMP_DIR="$(mktemp -d /tmp/sagada_tests.XXXXXX)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sagada_tests.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=== Sagada Test Suite (${#TESTS[@]} suites) ==="

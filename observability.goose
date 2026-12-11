@@ -104,11 +104,10 @@ fn w3c_hex_digit(n: u8) -> u8 {
     return if n < 10 { '0' + n } else { 'a' + (n - 10) };
 }
 
-fn w3c_append_nonzero_hex(out: u8[>..]&, nbytes: i64) {
+fn w3c_append_nonzero_hex(out: u8[>..]&, nbytes: i64) -> bool {
     var raw: u8[>..] = [];
-    sagada_random_bytes(nbytes, raw);
-    if raw.len < nbytes {
-        while raw.len < nbytes { raw.push(1); }
+    if !sagada_random_bytes(nbytes, raw) || raw.len < nbytes {
+        return false;
     }
     var all_zero = true;
     var i: i64 = 0;
@@ -126,6 +125,7 @@ fn w3c_append_nonzero_hex(out: u8[>..]&, nbytes: i64) {
         out.push(w3c_hex_digit(b & 0x0F));
         i += 1;
     }
+    return true;
 }
 
 fn sagada_w3c_parse_traceparent(hdr: const u8[:],
@@ -161,10 +161,14 @@ fn sagada_w3c_parse_traceparent(hdr: const u8[:],
 }
 
 fn sagada_w3c_generate_traceparent(out: u8[>..]&) {
+    var tid: u8[>..] = [];
+    var sid: u8[>..] = [];
+    if !w3c_append_nonzero_hex(tid, 16) { return; }
+    if !w3c_append_nonzero_hex(sid, 8) { return; }
     out.append("00-");
-    w3c_append_nonzero_hex(out, 16);
+    out.append(tid[..]);
     out.push('-');
-    w3c_append_nonzero_hex(out, 8);
+    out.append(sid[..]);
     out.append("-01");
 }
 
@@ -270,12 +274,12 @@ fn w3c_apply_before(req_h: u64) {
         tid.resize(0);
         pid.resize(0);
         flg.resize(0);
-        w3c_append_nonzero_hex(tid, 16);
+        if !w3c_append_nonzero_hex(tid, 16) { return; }
         flg.append("01");
     }
 
     var sid: u8[>..] = [];
-    w3c_append_nonzero_hex(sid, 8);
+    if !w3c_append_nonzero_hex(sid, 8) { return; }
 
     var tp: u8[>..] = [];
     tp.append("00-");

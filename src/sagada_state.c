@@ -554,10 +554,26 @@ int64_t sagada_metrics_latency_bucket(uint64_t m_h, int64_t idx) {
 
 typedef struct {
     sg_buf_t *bufs;
+    int64_t  *offs;
     int64_t   num_bufs;
     int64_t  *ints;
     int64_t   num_ints;
 } sg_bufbag_t;
+
+static void sg_bufbag_compact(sg_bufbag_t *bag, int64_t idx) {
+    int64_t off = bag->offs[idx];
+    if (off <= 0) return;
+    sg_buf_t *b = &bag->bufs[idx];
+    if (off >= b->len) {
+        sg_buf_clear(b);
+    } else {
+        int64_t rem = b->len - off;
+        memmove(b->data, b->data + off, (size_t)rem);
+        b->len = rem;
+        b->data[rem] = 0;
+    }
+    bag->offs[idx] = 0;
+}
 
 uint64_t sagada_bufbag_create(int64_t num_bufs, int64_t num_ints) {
     if (num_bufs < 0 || num_bufs > 64 || num_ints < 0 || num_ints > 64) return 0;
@@ -565,12 +581,23 @@ uint64_t sagada_bufbag_create(int64_t num_bufs, int64_t num_ints) {
     if (!bag) return 0;
     if (num_bufs > 0) {
         bag->bufs = (sg_buf_t *)calloc((size_t)num_bufs, sizeof(sg_buf_t));
-        if (!bag->bufs) { free(bag); return 0; }
+        bag->offs = (int64_t *)calloc((size_t)num_bufs, sizeof(int64_t));
+        if (!bag->bufs || !bag->offs) {
+            free(bag->bufs);
+            free(bag->offs);
+            free(bag);
+            return 0;
+        }
         bag->num_bufs = num_bufs;
     }
     if (num_ints > 0) {
         bag->ints = (int64_t *)calloc((size_t)num_ints, sizeof(int64_t));
-        if (!bag->ints) { free(bag->bufs); free(bag); return 0; }
+        if (!bag->ints) {
+            free(bag->bufs);
+            free(bag->offs);
+            free(bag);
+            return 0;
+        }
         bag->num_ints = num_ints;
     }
     return (uint64_t)(uintptr_t)bag;
@@ -581,6 +608,7 @@ void sagada_bufbag_destroy(uint64_t bag_h) {
     sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
     for (int64_t i = 0; i < bag->num_bufs; i++) sg_buf_free(&bag->bufs[i]);
     free(bag->bufs);
+    free(bag->offs);
     free(bag->ints);
     free(bag);
 }
@@ -590,27 +618,36 @@ void sagada_bufbag_clear(uint64_t bag_h, int64_t idx) {
     sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
     if (idx < 0 || idx >= bag->num_bufs) return;
     sg_buf_clear(&bag->bufs[idx]);
+    bag->offs[idx] = 0;
 }
 
 int64_t sagada_bufbag_len(uint64_t bag_h, int64_t idx) {
     if (!bag_h) return 0;
     sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
     if (idx < 0 || idx >= bag->num_bufs) return 0;
-    return bag->bufs[idx].len;
+    int64_t avail = bag->bufs[idx].len - bag->offs[idx];
+    return avail > 0 ? avail : 0;
 }
 
-void sagada_bufbag_append(uint64_t bag_h, int64_t idx, sagada_bytes_t data) {
-    if (!bag_h || !data.data || data.len <= 0) return;
+bool sagada_bufbag_append(uint64_t bag_h, int64_t idx, sagada_bytes_t data) {
+    if (!bag_h) return false;
     sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
-    if (idx < 0 || idx >= bag->num_bufs) return;
-    sg_buf_append(&bag->bufs[idx], data.data, data.len);
+    if (idx < 0 || idx >= bag->num_bufs) return false;
+    if (data.len <= 0) return true;
+    if (!data.data) return false;
+    sg_buf_t *b = &bag->bufs[idx];
+    if (bag->offs[idx] > 0 && (bag->offs[idx] >= b->len || b->len + data.len + 1 > b->cap)) {
+        sg_bufbag_compact(bag, idx);
+    }
+    return sg_buf_append(b, data.data, data.len);
 }
 
-void sagada_bufbag_set(uint64_t bag_h, int64_t idx, sagada_bytes_t data) {
-    if (!bag_h) return;
+bool sagada_bufbag_set(uint64_t bag_h, int64_t idx, sagada_bytes_t data) {
+    if (!bag_h) return false;
     sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
-    if (idx < 0 || idx >= bag->num_bufs) return;
-    sg_buf_set(&bag->bufs[idx], data.data, data.len);
+    if (idx < 0 || idx >= bag->num_bufs) return false;
+    bag->offs[idx] = 0;
+    return sg_buf_set(&bag->bufs[idx], data.data, data.len);
 }
 
 void sagada_bufbag_consume(uint64_t bag_h, int64_t idx, int64_t n) {
@@ -618,13 +655,15 @@ void sagada_bufbag_consume(uint64_t bag_h, int64_t idx, int64_t n) {
     sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
     if (idx < 0 || idx >= bag->num_bufs) return;
     sg_buf_t *b = &bag->bufs[idx];
-    if (n >= b->len) {
+    int64_t avail = b->len - bag->offs[idx];
+    if (n >= avail) {
         sg_buf_clear(b);
+        bag->offs[idx] = 0;
     } else {
-        int64_t rem = b->len - n;
-        memmove(b->data, b->data + n, (size_t)rem);
-        b->len = rem;
-        b->data[rem] = 0;
+        bag->offs[idx] += n;
+        if (bag->offs[idx] >= 65536 && bag->offs[idx] * 2 >= b->cap) {
+            sg_bufbag_compact(bag, idx);
+        }
     }
 }
 
@@ -632,7 +671,34 @@ void sagada_bufbag_read(uint64_t bag_h, int64_t idx, gs_rref out) {
     if (!bag_h) return;
     sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
     if (idx < 0 || idx >= bag->num_bufs) return;
-    sg_rref_append(out, bag->bufs[idx].data, bag->bufs[idx].len);
+    sg_buf_t *b = &bag->bufs[idx];
+    int64_t off = bag->offs[idx];
+    if (off < b->len) {
+        sg_rref_append(out, b->data + off, b->len - off);
+    }
+}
+
+int64_t sagada_bufbag_peek_byte(uint64_t bag_h, int64_t idx, int64_t rel_off) {
+    if (!bag_h || rel_off < 0) return -1;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_bufs) return -1;
+    sg_buf_t *b = &bag->bufs[idx];
+    int64_t avail = b->len - bag->offs[idx];
+    if (rel_off >= avail) return -1;
+    return (int64_t)b->data[bag->offs[idx] + rel_off];
+}
+
+bool sagada_bufbag_read_range(uint64_t bag_h, int64_t idx, int64_t rel_off, int64_t len, gs_rref out) {
+    if (!bag_h || rel_off < 0 || len < 0) return false;
+    sg_bufbag_t *bag = (sg_bufbag_t *)(uintptr_t)bag_h;
+    if (idx < 0 || idx >= bag->num_bufs) return false;
+    sg_buf_t *b = &bag->bufs[idx];
+    int64_t avail = b->len - bag->offs[idx];
+    if (rel_off > avail || len > avail - rel_off) return false;
+    if (len > 0) {
+        sg_rref_append(out, b->data + bag->offs[idx] + rel_off, len);
+    }
+    return true;
 }
 
 int64_t sagada_bufbag_get_i64(uint64_t bag_h, int64_t idx) {

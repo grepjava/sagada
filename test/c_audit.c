@@ -1,9 +1,9 @@
 /* test/c_audit.c — Standalone C11 sanitizer harness (ASan + UBSan + TSan)
- * exercising all 4 native sagada engine modules under single- and multi-threaded stress:
- *   - src/sagada_http.c   (request/response, chunked, query, form, cookies, multipart, base64, url)
- *   - src/sagada_router.c (radix tree, nest/merge, 405+Allow, HEAD, CORS, NormalizePath, concurrent reads)
- *   - src/sagada_state.c  (concurrent StateStore rwlock, RateLimiter, ServerMetrics, request IDs)
- *   - src/sagada_ws.c     (RFC 6455 SHA-1+Base64, masked/fragmented frame reassembly, ping/pong/close)
+ * exercising native sagada C11 engine modules under single- and multi-threaded stress:
+ *   - src/sagada_http.c        (request/response handles, parse-once query/form/multipart caches)
+ *   - src/sagada_router.c      (radix tree, nest/merge, single-lock layer snapshots, concurrent reads)
+ *   - src/sagada_state.c       (concurrent StateStore rwlock, RateLimiter, ServerMetrics, BufBag)
+ *   - src/sagada_crypto_gzip.c (OpenSSL EVP SHA-256/HMAC/AEAD, strict CSPRNG)
  */
 #define _POSIX_C_SOURCE 200809L
 #include "sagada.h"
@@ -80,6 +80,27 @@ static void test_http_engine(void) {
     assert(sagada_req_append_body(req, sb("hello "), 1024) == 6);
     assert(sagada_req_append_body(req, sb("world"), 1024) == 11);
     assert(sagada_req_append_body(req, sb("toolong"), 12) == -413);
+    /* Parse-once query/form/multipart caches & reset invalidation */
+    assert(!sagada_req_qcache_ready(req));
+    sagada_req_qcache_push(req, sb("tag"), sb("a b"));
+    sagada_req_qcache_push(req, sb("tag"), sb("c"));
+    sagada_req_qcache_mark_ready(req);
+    assert(sagada_req_qcache_ready(req) && sagada_req_qcache_count(req) == 2);
+    assert(sagada_req_qcache_count_for(req, sb("tag")) == 2);
+    ab_reset(&out);
+    assert(sagada_req_qcache_get_at(req, sb("tag"), 1, &out) && strcmp((char *)out.data, "c") == 0);
+    assert(!sagada_req_fcache_ready(req));
+    sagada_req_fcache_push(req, sb("k"), sb("v"));
+    sagada_req_fcache_mark_ready(req);
+    assert(sagada_req_fcache_ready(req));
+    ab_reset(&out);
+    assert(sagada_req_fcache_get(req, sb("k"), &out) && strcmp((char *)out.data, "v") == 0);
+    assert(!sagada_req_mcache_ready(req));
+    sagada_req_mcache_push(req, sb("f"), sb("a.txt"), sb("text/plain"), 0, 5);
+    sagada_req_mcache_mark_ready(req);
+    assert(sagada_req_mcache_ready(req) && sagada_req_mcache_count(req) == 1);
+    ab_reset(&out);
+    assert(sagada_req_mcache_data(req, 0, &out) && strcmp((char *)out.data, "hello") == 0);
     ab_reset(&out);
     sagada_req_body(req, &out);
     assert(strcmp((char *)out.data, "hello world") == 0);
@@ -125,15 +146,27 @@ static void test_bufbag_engine(void) {
     struct audit_buf out = {0};
     uint64_t bag = sagada_bufbag_create(3, 2);
     assert(bag != 0);
-    sagada_bufbag_append(bag, 0, sb("hello "));
-    sagada_bufbag_append(bag, 0, sb("world!"));
+    assert(sagada_bufbag_append(bag, 0, sb("hello ")));
+    assert(sagada_bufbag_append(bag, 0, sb("world!")));
     assert(sagada_bufbag_len(bag, 0) == 12);
+    assert(sagada_bufbag_peek_byte(bag, 0, 0) == 'h');
+    assert(sagada_bufbag_peek_byte(bag, 0, 6) == 'w');
+    assert(sagada_bufbag_peek_byte(bag, 0, 12) == -1);
     sagada_bufbag_consume(bag, 0, 6);
     assert(sagada_bufbag_len(bag, 0) == 6);
+    assert(sagada_bufbag_peek_byte(bag, 0, 0) == 'w');
+    ab_reset(&out);
+    assert(sagada_bufbag_read_range(bag, 0, 1, 4, &out) && strcmp((char *)out.data, "orld") == 0);
     ab_reset(&out);
     sagada_bufbag_read(bag, 0, &out);
     assert(strcmp((char *)out.data, "world!") == 0);
-    sagada_bufbag_set(bag, 1, sb("abc"));
+    /* Amortized consume compaction stress */
+    for (int k = 0; k < 2000; k++) {
+        assert(sagada_bufbag_append(bag, 0, sb("abcd")));
+        sagada_bufbag_consume(bag, 0, 4);
+    }
+    assert(sagada_bufbag_len(bag, 0) == 6);
+    assert(sagada_bufbag_set(bag, 1, sb("abc")));
     sagada_bufbag_clear(bag, 1);
     assert(sagada_bufbag_len(bag, 1) == 0);
     sagada_bufbag_set_i64(bag, 0, 42);
@@ -180,13 +213,17 @@ static void *stress_worker(void *arg) {
 
         int64_t eff_rid = (rc == SAGADA_MATCH_OK) ? rid : 0;
         int64_t lc = sagada_router_layer_count(sc->router, eff_rid);
+        struct audit_buf s2 = {0}, s3 = {0}, s4 = {0};
         for (int64_t k = 0; k < lc; k++) {
-            int64_t kind = sagada_router_layer_kind(sc->router, eff_rid, k);
+            int64_t p_i64 = 0;
+            uint64_t p_u64 = 0;
+            bool p_bool = false;
+            ab_reset(&out); ab_reset(&s2); ab_reset(&s3); ab_reset(&s4);
+            int64_t kind = sagada_router_layer_snapshot(sc->router, eff_rid, k,
+                &p_i64, &p_u64, &p_bool, &out, &s2, &s3, &s4);
             assert(kind > 0);
-            (void)sagada_router_layer_param_bool(sc->router, eff_rid, k);
-            ab_reset(&out);
-            sagada_router_layer_param_str(sc->router, eff_rid, k, 1, &out);
         }
+        ab_free(&s2); ab_free(&s3); ab_free(&s4);
 
         /* Concurrent StateStore, RateLimiter, Metrics, RequestId */
         sagada_state_incr(sc->state, sb("hits"), 1);
@@ -269,7 +306,8 @@ static void test_crypto_gzip_engine(void) {
 
     /* ChaCha20-Poly1305 AEAD seal / open / empty plaintext / AAD mismatch / tag tamper */
     sagada_sha256(sb("key-secret-2"), &key);
-    sagada_random_bytes(12, &nonce);
+    assert(sagada_random_bytes(12, &nonce));
+    assert(!sagada_random_bytes(-1, &nonce));
     assert(key.len == 32 && nonce.len == 12);
     sagada_bytes_t kb = { key.data, key.len };
     sagada_bytes_t nb = { nonce.data, nonce.len };

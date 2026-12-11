@@ -1,13 +1,14 @@
-// sagada/compression.goose — Pure-Goose IEEE CRC-32, RFC 1951 Deflate
+// sagada/compression.goose — Pure-Goose IEEE CRC-32, Adler-32, RFC 1951 Raw Deflate
 // (LZ77 + Fixed Huffman encoder; Stored + Fixed + Dynamic Huffman decoder),
-// RFC 1952 GZIP, and HTTP Accept-Encoding response compression middleware.
+// RFC 1950 Zlib (`Content-Encoding: deflate`), RFC 1952 GZIP, and HTTP
+// Accept-Encoding q-value response compression middleware.
 namespace sagada;
 
 import std;
 import .http;
 
 // ============================================================================
-// IEEE CRC-32 & Little-Endian Helpers
+// IEEE CRC-32, Adler-32 & Endian Helpers
 // ============================================================================
 
 fn comp_crc32(data: const u8[:]) -> u32 {
@@ -26,6 +27,18 @@ fn comp_crc32(data: const u8[:]) -> u32 {
     return crc ^ 0xFFFFFFFF;
 }
 
+fn comp_adler32(data: const u8[:]) -> u32 {
+    var s1: u32 = 1;
+    var s2: u32 = 0;
+    var i: i64 = 0;
+    while i < data.len {
+        s1 = (s1 + data[i]) % 65521;
+        s2 = (s2 + s1) % 65521;
+        i += 1;
+    }
+    return (s2 << 16) | s1;
+}
+
 fn comp_le32(data: const u8[:], off: i64) -> u32 {
     return data[off] |
            ((data[off + 1] as u32) << 8) |
@@ -33,11 +46,25 @@ fn comp_le32(data: const u8[:], off: i64) -> u32 {
            ((data[off + 3] as u32) << 24);
 }
 
+fn comp_be32(data: const u8[:], off: i64) -> u32 {
+    return ((data[off] as u32) << 24) |
+           ((data[off + 1] as u32) << 16) |
+           ((data[off + 2] as u32) << 8) |
+           data[off + 3];
+}
+
 fn comp_append_le32(out: u8[>..]&, v: u32) {
     out.push((v & 0xFF) as u8);
     out.push(((v >> 8) & 0xFF) as u8);
     out.push(((v >> 16) & 0xFF) as u8);
     out.push(((v >> 24) & 0xFF) as u8);
+}
+
+fn comp_append_be32(out: u8[>..]&, v: u32) {
+    out.push(((v >> 24) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push((v & 0xFF) as u8);
 }
 
 // ============================================================================
@@ -128,7 +155,7 @@ fn comp_put_match(bw: CompBitWriter&, out: u8[>..]&, match_len: i64, match_dist:
 }
 
 // Fast LZ77 + Fixed Huffman RFC 1951 raw deflate encoder
-fn sagada_deflate_compress(src: const u8[:], out: u8[>..]&) {
+fn sagada_raw_deflate_compress(src: const u8[:], out: u8[>..]&) {
     var bw = CompBitWriter { .. };
     // BFINAL=1, BTYPE=01 (fixed Huffman)
     comp_bitw_put(bw, out, 1, 1);
@@ -182,10 +209,18 @@ fn sagada_deflate_compress(src: const u8[:], out: u8[>..]&) {
     comp_bitw_flush(bw, out);
 }
 
+// RFC 1950 zlib-wrapped deflate (the format required by HTTP `Content-Encoding: deflate` per RFC 9110 §8.4.2)
+fn sagada_deflate_compress(src: const u8[:], out: u8[>..]&) {
+    out.push(0x78); // CMF: CM=8 (deflate), CINFO=7 (32K window)
+    out.push(0x9C); // FLG: FLEVEL=2, FDICT=0, FCHECK=28 ((0x78*256+0x9C)%31 == 0)
+    sagada_raw_deflate_compress(src, out);
+    comp_append_be32(out, comp_adler32(src));
+}
+
 fn sagada_gzip_compress(src: const u8[:], out: u8[>..]&) {
     var hdr: u8[10] = [0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF];
     out.append(hdr[..]);
-    sagada_deflate_compress(src, out);
+    sagada_raw_deflate_compress(src, out);
     let crc = comp_crc32(src);
     let isize = ((src.len as u64) & 0xFFFFFFFF) as u32;
     comp_append_le32(out, crc);
@@ -315,7 +350,7 @@ fn comp_inflate_codes(br: CompBitReader&, src: const u8[:],
     }
 }
 
-fn sagada_deflate_decompress(src: const u8[:], max_out: i64, out: u8[>..]&) -> bool {
+fn sagada_raw_deflate_decompress(src: const u8[:], max_out: i64, out: u8[>..]&) -> bool {
     if src.len <= 0 { return false; }
     let start_len = out.len;
     var br = CompBitReader { .. };
@@ -433,6 +468,28 @@ fn sagada_deflate_decompress(src: const u8[:], max_out: i64, out: u8[>..]&) -> b
     return true;
 }
 
+// RFC 1950 zlib-wrapped deflate decompressor with CMF/FLG + Adler-32 verification
+fn sagada_deflate_decompress(src: const u8[:], max_out: i64, out: u8[>..]&) -> bool {
+    if src.len < 6 { return false; }
+    let cmf = src[0];
+    let flg = src[1];
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 { return false; }
+    if ((((cmf as u32) * 256) + flg) % 31) != 0 { return false; }
+    if (flg & 0x20) != 0 { return false; } // FDICT not supported
+
+    let start_len = out.len;
+    if !sagada_raw_deflate_decompress(src[2..src.len - 4], max_out, out) {
+        return false;
+    }
+    let exp_adler = comp_be32(src, src.len - 4);
+    let got_adler = comp_adler32(out[start_len..]);
+    if got_adler != exp_adler {
+        out.resize(start_len);
+        return false;
+    }
+    return true;
+}
+
 fn sagada_gzip_decompress(src: const u8[:], max_out: i64, out: u8[>..]&) -> bool {
     if src.len < 18 { return false; }
     if src[0] != 0x1F || src[1] != 0x8B || src[2] != 0x08 { return false; }
@@ -457,7 +514,7 @@ fn sagada_gzip_decompress(src: const u8[:], max_out: i64, out: u8[>..]&) -> bool
     if pos + 8 > src.len { return false; }
 
     let start_len = out.len;
-    if !sagada_deflate_decompress(src[pos..src.len - 8], max_out, out) {
+    if !sagada_raw_deflate_decompress(src[pos..src.len - 8], max_out, out) {
         return false;
     }
     let produced = out.len - start_len;
@@ -474,6 +531,22 @@ fn sagada_gzip_decompress(src: const u8[:], max_out: i64, out: u8[>..]&) -> bool
 // ============================================================================
 // Public Compression API
 // ============================================================================
+
+fn raw_deflate_compress(data: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    sagada_raw_deflate_compress(data, out);
+    return out;
+}
+
+fn raw_deflate_decompress(data: const u8[:], max_out: i64) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = sagada_raw_deflate_decompress(data, max_out, out);
+    return out, ok;
+}
+
+fn raw_deflate_decompress(data: const u8[:]) -> u8[>..], bool {
+    return raw_deflate_decompress(data, 64 * 1024 * 1024);
+}
 
 fn deflate_compress(data: const u8[:]) -> u8[>..] {
     var out: u8[>..] = [];
@@ -511,11 +584,50 @@ fn gzip_decompress(data: const u8[:]) -> u8[>..], bool {
 // Response Compression Middleware (LAYER_COMPRESSION)
 // ============================================================================
 
-// Returns 1 for gzip, 2 for deflate, 0 for none. Respects `;q=0` rejection.
+// Parse RFC 9110 §12.4.2 qvalue ("0"["." 0*3DIGIT] | "1"["." 0*3"0"]) into 0..1000, or -1 if invalid.
+fn comp_parse_qvalue(raw: const u8[:]) -> i64 {
+    var s: i64 = 0;
+    var e = raw.len;
+    while s < e && (raw[s] == ' ' || raw[s] == '\t') { s += 1; }
+    while e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t') { e -= 1; }
+    let v = raw[s..e];
+    if v.len == 0 { return -1; }
+    if v[0] == '1' {
+        if v.len == 1 { return 1000; }
+        if v[1] != '.' || v.len > 5 { return -1; }
+        var k: i64 = 2;
+        while k < v.len {
+            if v[k] != '0' { return -1; }
+            k += 1;
+        }
+        return 1000;
+    }
+    if v[0] == '0' {
+        if v.len == 1 { return 0; }
+        if v[1] != '.' || v.len > 5 { return -1; }
+        var q: i64 = 0;
+        var scale: i64 = 100;
+        var k: i64 = 2;
+        while k < v.len {
+            let c = v[k];
+            if c < '0' || c > '9' { return -1; }
+            q += (c - '0') * scale;
+            scale /= 10;
+            k += 1;
+        }
+        return q;
+    }
+    return -1;
+}
+
+// Returns 1 for gzip, 2 for deflate, 0 for none.
+// Honors RFC 9110 Accept-Encoding q-values (0..1000), `*` wildcard, and `q=0` exclusions.
 fn comp_select_encoding(ae: const u8[:]) -> i64 {
     if ae.len <= 0 { return 0; }
-    var has_gzip = false;
-    var has_deflate = false;
+    var q_gzip: i64 = -1;
+    var q_deflate: i64 = -1;
+    var q_star: i64 = -1;
+
     var i: i64 = 0;
     while i < ae.len {
         while i < ae.len && (ae[i] == ' ' || ae[i] == '\t' || ae[i] == ',') { i += 1; }
@@ -530,48 +642,62 @@ fn comp_select_encoding(ae: const u8[:]) -> i64 {
         var tok_trim = tok_end;
         while tok_trim > start && (ae[tok_trim - 1] == ' ' || ae[tok_trim - 1] == '\t') { tok_trim -= 1; }
 
-        var q_zero = false;
-        if tok_end < end {
-            var p = tok_end + 1;
-            while p + 2 < end {
-                if (ae[p] == 'q' || ae[p] == 'Q') && ae[p + 1] == '=' {
-                    let qv = p + 2;
-                    if qv < end && ae[qv] == '0' {
-                        q_zero = true;
-                        var qk = qv + 1;
-                        while qk < end && ae[qk] != ';' {
-                            if ae[qk] >= '1' && ae[qk] <= '9' { q_zero = false; break; }
-                            qk += 1;
-                        }
+        var q: i64 = 1000;
+        var q_valid = true;
+        var p = tok_end;
+        while p < end {
+            if ae[p] == ';' { p += 1; }
+            while p < end && (ae[p] == ' ' || ae[p] == '\t') { p += 1; }
+            let pstart = p;
+            while p < end && ae[p] != ';' { p += 1; }
+            var pend = p;
+            while pend > pstart && (ae[pend - 1] == ' ' || ae[pend - 1] == '\t') { pend -= 1; }
+            if pend > pstart {
+                var eq = pstart;
+                while eq < pend && ae[eq] != '=' { eq += 1; }
+                var ke = eq;
+                while ke > pstart && (ae[ke - 1] == ' ' || ae[ke - 1] == '\t') { ke -= 1; }
+                if eq < pend && (ke - pstart) == 1 && (ae[pstart] == 'q' || ae[pstart] == 'Q') {
+                    let parsed = comp_parse_qvalue(ae[eq + 1..pend]);
+                    if parsed < 0 {
+                        q_valid = false;
+                    } else {
+                        q = parsed;
                     }
                     break;
                 }
-                p += 1;
             }
         }
-        if q_zero { continue; }
+        if !q_valid { continue; }
 
         let tok = ae[start..tok_trim];
         if sagada_ascii_ieq(tok, "gzip") || sagada_ascii_ieq(tok, "x-gzip") {
-            has_gzip = true;
+            if q_gzip < 0 || q > q_gzip { q_gzip = q; }
         } else if sagada_ascii_ieq(tok, "deflate") {
-            has_deflate = true;
+            if q_deflate < 0 || q > q_deflate { q_deflate = q; }
+        } else if tok.len == 1 && tok[0] == '*' {
+            if q_star < 0 || q > q_star { q_star = q; }
         }
     }
-    if has_gzip { return 1; }
-    if has_deflate { return 2; }
-    return 0;
+
+    let eff_gzip = if q_gzip >= 0 { q_gzip } else if q_star >= 0 { q_star } else { 0 };
+    let eff_deflate = if q_deflate >= 0 { q_deflate } else if q_star >= 0 { q_star } else { 0 };
+    if eff_gzip <= 0 && eff_deflate <= 0 { return 0; }
+    if eff_gzip >= eff_deflate { return 1; }
+    return 2;
 }
 
-fn comp_contains_icase(s: const u8[:], needle: const u8[:]) -> bool {
-    if needle.len == 0 { return true; }
-    if s.len < needle.len { return false; }
-    var i: i64 = 0;
-    while i + needle.len <= s.len {
-        if sagada_ascii_ieq(s[i..i + needle.len], needle) { return true; }
-        i += 1;
+fn comp_append_vary_ae(resp_h: u64) {
+    var vary: u8[>..] = [];
+    if sagada_resp_header_get(resp_h, "Vary", vary) && vary.len > 0 {
+        if !http_contains_token_ci(vary[..], "*") &&
+           !http_contains_token_ci(vary[..], "accept-encoding") {
+            vary.append(", Accept-Encoding");
+            sagada_resp_set_header(resp_h, "Vary", vary[..]);
+        }
+    } else {
+        sagada_resp_set_header(resp_h, "Vary", "Accept-Encoding");
     }
-    return false;
 }
 
 fn apply_compression_layer(req_h: u64, resp_h: u64, min_bytes: i64) {
@@ -586,6 +712,10 @@ fn apply_compression_layer(req_h: u64, resp_h: u64, min_bytes: i64) {
     if blen <= 0 || blen < min_bytes {
         return;
     }
+
+    // Response representation varies on Accept-Encoding even when sent uncompressed.
+    comp_append_vary_ae(resp_h);
+
     var ae: u8[>..] = [];
     if !sagada_req_header_get(req_h, "accept-encoding", ae) {
         return;
@@ -607,15 +737,6 @@ fn apply_compression_layer(req_h: u64, resp_h: u64, min_bytes: i64) {
             sagada_resp_set_header(resp_h, "Content-Encoding", "gzip");
         } else {
             sagada_resp_set_header(resp_h, "Content-Encoding", "deflate");
-        }
-        var vary: u8[>..] = [];
-        if sagada_resp_header_get(resp_h, "Vary", vary) && vary.len > 0 {
-            if !comp_contains_icase(vary[..], "accept-encoding") {
-                vary.append(", Accept-Encoding");
-                sagada_resp_set_header(resp_h, "Vary", vary[..]);
-            }
-        } else {
-            sagada_resp_set_header(resp_h, "Vary", "Accept-Encoding");
         }
     }
 }
