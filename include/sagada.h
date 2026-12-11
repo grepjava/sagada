@@ -131,6 +131,8 @@ bool     sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_byte
 bool     sagada_req_mcache_overflow(uint64_t req_h);
 bool     sagada_req_any_cache_overflow(uint64_t req_h);
 bool     sagada_req_check_param_limits(uint64_t req_h);
+bool     sagada_req_is_form_ct(uint64_t req_h);
+bool     sagada_req_multipart_boundary(uint64_t req_h, gs_rref out);
 int64_t  sagada_req_mcache_count(uint64_t req_h);
 bool     sagada_req_mcache_name(uint64_t req_h, int64_t idx, gs_rref out);
 bool     sagada_req_mcache_filename(uint64_t req_h, int64_t idx, gs_rref out);

@@ -268,7 +268,6 @@ fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
     var s2: u8[>..] = [];
     var s3: u8[>..] = [];
     var s4: u8[>..] = [];
-    var param_checked = false;
     for i in count {
         s1.resize(0);
         s2.resize(0);
@@ -276,16 +275,13 @@ fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
         s4.resize(0);
         let kind = sagada_router_layer_snapshot(rh, route_id, i, p_i64, p_u64, p_bool, s1, s2, s3, s4);
         if kind == LAYER_CUSTOM {
-            // Enforce query/form/multipart parameter cap BEFORE custom middleware or handlers run.
-            if !param_checked {
-                param_checked = true;
-                if !sagada_req_check_param_limits(ctx.req.handle) {
-                    return payload_too_large("Too many request parameters"), i;
-                }
-            }
             let res = M(ctx, p_i64, MW_BEFORE, mw_continue());
             if res.handle != 0 {
                 return res, i;
+            }
+            // If custom MW_BEFORE triggered parameter overflow, fail closed immediately before next layer/handler.
+            if sagada_req_any_cache_overflow(ctx.req.handle) {
+                return payload_too_large("Too many request parameters"), i;
             }
         } else if kind > 0 {
             let res = mw_run_builtin_before(ctx, kind, p_i64, p_u64, p_bool, s1[..], s2[..], s3[..]);
@@ -294,10 +290,10 @@ fn run_layers_before<M>(ctx: Context, route_id: i64) -> Response, i64 {
             }
         }
     }
-    if !param_checked {
-        if !sagada_req_check_param_limits(ctx.req.handle) {
-            return payload_too_large("Too many request parameters"), count;
-        }
+    // Enforce query/form/multipart parameter caps on matched routes (route_id > 0) AFTER
+    // auth/rate-limit/body-limit middleware and BEFORE the route handler runs.
+    if route_id > 0 && !sagada_req_check_param_limits(ctx.req.handle) {
+        return payload_too_large("Too many request parameters"), count;
     }
     return mw_continue(), count;
 }

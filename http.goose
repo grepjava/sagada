@@ -162,6 +162,8 @@ extern fn sagada_req_mcache_push(req_h: u64, name: const u8[:], filename: const 
 extern fn sagada_req_mcache_overflow(req_h: u64) -> bool;
 extern fn sagada_req_any_cache_overflow(req_h: u64) -> bool;
 extern fn sagada_req_check_param_limits(req_h: u64) -> bool;
+extern fn sagada_req_is_form_ct(req_h: u64) -> bool;
+extern fn sagada_req_multipart_boundary(req_h: u64, out: u8[>..]&) -> bool;
 extern fn sagada_req_mcache_count(req_h: u64) -> i64;
 extern fn sagada_req_mcache_name(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
 extern fn sagada_req_mcache_filename(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
@@ -982,6 +984,10 @@ fn http_ensure_query_cache(req_h: u64) {
 
 fn http_ensure_form_cache(req_h: u64) {
     if req_h == 0 || sagada_req_fcache_ready(req_h) { return; }
+    if !sagada_req_is_form_ct(req_h) {
+        sagada_req_fcache_mark_ready(req_h);
+        return;
+    }
     var body: u8[>..] = [];
     sagada_req_body(req_h, body);
     let src = body[..];
@@ -1087,14 +1093,39 @@ fn sagada_req_cookie_get(req_h: u64, name: const u8[:], out: u8[>..]&) -> bool {
     return false;
 }
 
-// Multipart (multipart/form-data) single-pass cached parser
-fn http_find_bytes(hay: const u8[:], start: i64, needle: const u8[:]) -> i64 {
-    if needle.len <= 0 || start < 0 || start + needle.len > hay.len { return -1; }
-    let last = hay.len - needle.len;
+// Multipart (multipart/*) single-pass cached parser with linear-time O(N) KMP search
+fn http_kmp_build(pat: const u8[:], lps: i64[:]) {
+    lps[0] = 0;
+    var len: i64 = 0;
+    var i: i64 = 1;
+    while i < pat.len {
+        if pat[i] == pat[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len > 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+}
+
+fn http_kmp_find(hay: const u8[:], start: i64, pat: const u8[:], lps: const i64[:]) -> i64 {
+    if pat.len <= 0 || start < 0 || start > hay.len - pat.len { return -1; }
     var i = start;
-    while i <= last {
-        if hay[i] == needle[0] && hay[i..i + needle.len] == needle { return i; }
-        i += 1;
+    var j: i64 = 0;
+    while i < hay.len {
+        if hay[i] == pat[j] {
+            i += 1;
+            j += 1;
+            if j == pat.len { return i - pat.len; }
+        } else if j > 0 {
+            j = lps[j - 1];
+        } else {
+            i += 1;
+        }
     }
     return -1;
 }
@@ -1132,13 +1163,8 @@ fn http_extract_quoted_param(s: const u8[:], param: const u8[:], out: u8[>..]&) 
 
 fn http_ensure_multipart_cache(req_h: u64) {
     if req_h == 0 || sagada_req_mcache_ready(req_h) { return; }
-    var ct: u8[>..] = [];
-    if !sagada_req_header_get(req_h, "content-type", ct) {
-        sagada_req_mcache_mark_ready(req_h);
-        return;
-    }
     var bnd: u8[>..] = [];
-    if !http_extract_quoted_param(ct[..], "boundary", bnd) || bnd.len == 0 {
+    if !sagada_req_multipart_boundary(req_h, bnd) || bnd.len == 0 || bnd.len > 70 {
         sagada_req_mcache_mark_ready(req_h);
         return;
     }
@@ -1146,6 +1172,8 @@ fn http_ensure_multipart_cache(req_h: u64) {
     var delim: u8[>..] = [];
     delim.append("--");
     delim.append(bnd[..]);
+    var lps: i64[72] = [0; 72];
+    http_kmp_build(delim[..], lps[..delim.len]);
 
     var body_buf: u8[>..] = [];
     sagada_req_body(req_h, body_buf);
@@ -1155,7 +1183,7 @@ fn http_ensure_multipart_cache(req_h: u64) {
     var pfile: u8[>..] = [];
     var pct: u8[>..] = [];
 
-    var pos = http_find_bytes(body, 0, delim[..]);
+    var pos = http_kmp_find(body, 0, delim[..], lps[..delim.len]);
     while pos >= 0 {
         pos += delim.len;
         if pos + 2 <= body.len && body[pos] == '-' && body[pos + 1] == '-' { break; }
@@ -1163,7 +1191,7 @@ fn http_ensure_multipart_cache(req_h: u64) {
         else if pos < body.len && body[pos] == '\n' { pos += 1; }
         else { break; }
 
-        let next = http_find_bytes(body, pos, delim[..]);
+        let next = http_kmp_find(body, pos, delim[..], lps[..delim.len]);
         if next < 0 { break; }
 
         var part_end = next;

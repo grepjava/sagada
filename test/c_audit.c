@@ -1076,6 +1076,45 @@ int main(void) {
         assert(sagada_req_any_cache_overflow(rlim));
         sagada_req_destroy(rlim);
         free(qbuf);
+
+        /* Shared RFC 2046 multipart boundary parser + O(N) KMP scan on 16 MiB of '-' */
+        {
+            uint64_t rmp = sagada_req_create();
+            struct audit_buf bnd = {0};
+            /* Reject non-multipart, missing semicolon, trailing junk, >70 chars */
+            sagada_req_add_header(rmp, sb("Content-Type"), sb("text/plain; boundary=B"));
+            assert(!sagada_req_multipart_boundary(rmp, &bnd));
+            sagada_req_reset(rmp);
+            sagada_req_add_header(rmp, sb("Content-Type"), sb("multipart/form-data; boundary=B junk"));
+            assert(!sagada_req_multipart_boundary(rmp, &bnd));
+            sagada_req_reset(rmp);
+            sagada_req_add_header(rmp, sb("Content-Type"), sb("multipart/form-data; charset=utf-8 boundary=B"));
+            assert(!sagada_req_multipart_boundary(rmp, &bnd));
+            sagada_req_reset(rmp);
+            sagada_req_add_header(rmp, sb("Content-Type"),
+                sb("multipart/form-data; boundary=0123456789012345678901234567890123456789012345678901234567890123456789X"));
+            assert(!sagada_req_multipart_boundary(rmp, &bnd));
+            /* Accept valid quoted parameter skip + 70-char boundary */
+            sagada_req_reset(rmp);
+            sagada_req_add_header(rmp, sb("Content-Type"),
+                sb("multipart/form-data; foo=\"x; boundary=fake\"; boundary=---------------------------------------------------------------------X"));
+            assert(sagada_req_multipart_boundary(rmp, &bnd));
+            assert(bnd.len == 70 && bnd.data[69] == 'X');
+
+            /* Linear-time KMP check: 16 MiB body of '-' with 70-byte boundary "---...---X" */
+            size_t dash_len = 16 * 1024 * 1024;
+            uint8_t *dashes = (uint8_t *)malloc(dash_len);
+            assert(dashes != NULL);
+            memset(dashes, '-', dash_len);
+            assert(sagada_req_append_body(rmp, (sagada_bytes_t){dashes, (int64_t)dash_len}, (int64_t)dash_len) == (int64_t)dash_len);
+            int64_t t0 = sagada_monotonic_ns();
+            assert(sagada_req_check_param_limits(rmp));
+            int64_t dt_ms = (sagada_monotonic_ns() - t0) / 1000000;
+            assert(dt_ms < 2000);
+            free(dashes);
+            ab_free(&bnd);
+            sagada_req_destroy(rmp);
+        }
     }
     test_concurrent_router_and_state();
     test_crypto_gzip_engine();

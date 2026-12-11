@@ -298,6 +298,11 @@ void sagada_req_add_header(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t va
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     sg_kv_list_push(&r->headers, key.data, key.len,
                     val.data ? val.data : (const uint8_t *)"", val.len);
+    if (r->form_parsed || r->form_overflow) {
+        r->form_parsed   = false;
+        r->form_overflow = false;
+        sg_kv_cache_clear(&r->form_cache);
+    }
     if (r->mp_parsed || r->mp_overflow) {
         r->mp_parsed   = false;
         r->mp_overflow = false;
@@ -581,82 +586,180 @@ static bool sg_kv_exceeds_cap(const uint8_t *data, int64_t len) {
     return false;
 }
 
-static int64_t sg_find_bytes_in(const uint8_t *hay, int64_t hlen, int64_t start,
-                                const uint8_t *needle, int64_t nlen) {
-    if (nlen <= 0 || start < 0 || start > hlen - nlen) return -1;
-    const uint8_t *p = hay + start;
-    int64_t rem = hlen - start;
-    while (rem >= nlen) {
-        const uint8_t *hit = (const uint8_t *)memchr(p, needle[0], (size_t)(rem - nlen + 1));
-        if (!hit) return -1;
-        if (nlen == 1 || memcmp(hit + 1, needle + 1, (size_t)(nlen - 1)) == 0) {
-            return (int64_t)(hit - hay);
+/* RFC 2046 §5.1.1 maximum multipart boundary length */
+#define SAGADA_MAX_MP_BOUNDARY 70
+
+static bool sg_req_first_ct(const sg_request_t *r, const uint8_t **ct_out, int64_t *len_out) {
+    for (int64_t i = 0; i < r->headers.len; i++) {
+        if (sg_ieq(r->headers.items[i].key.data, r->headers.items[i].key.len,
+                   (const uint8_t *)"content-type", 12)) {
+            *ct_out  = r->headers.items[i].val.data;
+            *len_out = r->headers.items[i].val.len;
+            return (*ct_out != NULL && *len_out > 0);
         }
-        rem -= (int64_t)(hit - p) + 1;
-        p = hit + 1;
     }
-    return -1;
+    return false;
 }
 
-static bool sg_extract_ct_boundary(const uint8_t *ct, int64_t ct_len,
-                                   const uint8_t **bnd_out, int64_t *blen_out) {
-    int64_t i = 0;
+static bool sg_req_is_form_ct_internal(const sg_request_t *r) {
+    const uint8_t *ct = NULL;
+    int64_t ct_len = 0;
+    if (!sg_req_first_ct(r, &ct, &ct_len)) return false;
+    int64_t ms = 0;
+    while (ms < ct_len && (ct[ms] == ' ' || ct[ms] == '\t')) ms++;
+    int64_t me = ms;
+    while (me < ct_len && ct[me] != ';') me++;
+    while (me > ms && (ct[me - 1] == ' ' || ct[me - 1] == '\t')) me--;
+    return sg_ieq(ct + ms, me - ms, (const uint8_t *)"application/x-www-form-urlencoded", 33);
+}
+
+bool sagada_req_is_form_ct(uint64_t req_h) {
+    if (!req_h) return false;
+    return sg_req_is_form_ct_internal((const sg_request_t *)(uintptr_t)req_h);
+}
+
+/* Single canonical RFC 9110 / RFC 2046 multipart boundary parser shared by both
+ * the pre-handler cap check and Goose's multipart cache parser. */
+static bool sg_req_multipart_boundary_internal(const sg_request_t *r,
+                                               const uint8_t **bnd_out,
+                                               int64_t *blen_out) {
+    const uint8_t *ct = NULL;
+    int64_t ct_len = 0;
+    if (!sg_req_first_ct(r, &ct, &ct_len)) return false;
+
+    int64_t ms = 0;
+    while (ms < ct_len && (ct[ms] == ' ' || ct[ms] == '\t')) ms++;
+    int64_t semi = ms;
+    while (semi < ct_len && ct[semi] != ';') semi++;
+    int64_t me = semi;
+    while (me > ms && (ct[me - 1] == ' ' || ct[me - 1] == '\t')) me--;
+    /* Require multipart/<subtype> media type */
+    if ((me - ms) <= 10 || !sg_ieq(ct + ms, 10, (const uint8_t *)"multipart/", 10)) {
+        return false;
+    }
+
+    int64_t i = semi;
     while (i < ct_len) {
-        while (i < ct_len && (ct[i] == ';' || ct[i] == ' ' || ct[i] == '\t')) i++;
+        if (ct[i] != ';') break;
+        i++;
+        while (i < ct_len && (ct[i] == ' ' || ct[i] == '\t')) i++;
+        if (i >= ct_len) break;
+        if (ct[i] == ';') continue;
+
         int64_t ks = i;
         while (i < ct_len && ct[i] != '=' && ct[i] != ';') i++;
         int64_t ke = i;
         while (ke > ks && (ct[ke - 1] == ' ' || ct[ke - 1] == '\t')) ke--;
-        if (i < ct_len && ct[i] == '=') {
+        if (i >= ct_len || ct[i] != '=') {
+            continue;
+        }
+        i++; /* consume '=' */
+        while (i < ct_len && (ct[i] == ' ' || ct[i] == '\t')) i++;
+
+        const uint8_t *vs = NULL;
+        int64_t vlen = 0;
+        bool valid_val = false;
+        if (i < ct_len && ct[i] == '"') {
             i++;
-            while (i < ct_len && (ct[i] == ' ' || ct[i] == '\t')) i++;
-            const uint8_t *vs = NULL;
-            int64_t vlen = 0;
+            int64_t start = i;
+            while (i < ct_len && ct[i] != '"') i++;
             if (i < ct_len && ct[i] == '"') {
-                i++;
-                int64_t start = i;
-                while (i < ct_len && ct[i] != '"') i++;
                 vs = ct + start;
                 vlen = i - start;
-                if (i < ct_len && ct[i] == '"') i++;
-            } else {
-                int64_t start = i;
-                while (i < ct_len && ct[i] != ';') i++;
-                int64_t ve = i;
-                while (ve > start && (ct[ve - 1] == ' ' || ct[ve - 1] == '\t')) ve--;
-                vs = ct + start;
-                vlen = ve - start;
+                i++; /* consume closing quote */
+                while (i < ct_len && (ct[i] == ' ' || ct[i] == '\t')) i++;
+                valid_val = (i >= ct_len || ct[i] == ';');
             }
-            if (sg_ieq(ct + ks, ke - ks, (const uint8_t *)"boundary", 8)) {
-                *bnd_out = vs;
-                *blen_out = vlen;
-                return vlen > 0;
+        } else {
+            int64_t start = i;
+            while (i < ct_len && ct[i] != ';' && ct[i] != ' ' && ct[i] != '\t' &&
+                   ct[i] != '\r' && ct[i] != '\n') {
+                i++;
             }
+            vs = ct + start;
+            vlen = i - start;
+            while (i < ct_len && (ct[i] == ' ' || ct[i] == '\t')) i++;
+            valid_val = (i >= ct_len || ct[i] == ';');
+        }
+
+        if (sg_ieq(ct + ks, ke - ks, (const uint8_t *)"boundary", 8)) {
+            if (!valid_val || vlen <= 0 || vlen > SAGADA_MAX_MP_BOUNDARY) {
+                return false;
+            }
+            *bnd_out  = vs;
+            *blen_out = vlen;
+            return true;
         }
         while (i < ct_len && ct[i] != ';') i++;
     }
     return false;
 }
 
+bool sagada_req_multipart_boundary(uint64_t req_h, gs_rref out) {
+    if (!req_h) return false;
+    const uint8_t *bnd = NULL;
+    int64_t blen = 0;
+    if (!sg_req_multipart_boundary_internal((const sg_request_t *)(uintptr_t)req_h, &bnd, &blen)) {
+        return false;
+    }
+    sg_rref_append(out, bnd, blen);
+    return true;
+}
+
+/* Linear-time O(N) KMP search (delim length <= SAGADA_MAX_MP_BOUNDARY + 2 = 72). */
+static void sg_kmp_build(const uint8_t *pat, int64_t plen, uint8_t *lps) {
+    lps[0] = 0;
+    int64_t len = 0;
+    int64_t i = 1;
+    while (i < plen) {
+        if (pat[i] == pat[len]) {
+            len++;
+            lps[i] = (uint8_t)len;
+            i++;
+        } else if (len > 0) {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i++;
+        }
+    }
+}
+
+static int64_t sg_kmp_find(const uint8_t *hay, int64_t hlen, int64_t start,
+                           const uint8_t *pat, int64_t plen, const uint8_t *lps) {
+    if (plen <= 0 || start < 0 || start > hlen - plen) return -1;
+    int64_t i = start;
+    int64_t j = 0;
+    while (i < hlen) {
+        if (hay[i] == pat[j]) {
+            i++;
+            j++;
+            if (j == plen) return i - plen;
+        } else if (j > 0) {
+            j = lps[j - 1];
+        } else {
+            i++;
+        }
+    }
+    return -1;
+}
+
 static bool sg_mp_exceeds_cap(const uint8_t *body, int64_t blen,
                               const uint8_t *bnd, int64_t bnd_len) {
-    if (!body || !bnd || bnd_len <= 0 || bnd_len > 1024 * 1024) return false;
+    if (!body || !bnd || bnd_len <= 0 || bnd_len > SAGADA_MAX_MP_BOUNDARY) return false;
     int64_t dlen = bnd_len + 2;
-    /* Shortest possible valid part is "--<bnd>\n\n\n" -> dlen + 3 bytes before next delim. */
-    if (blen < (SAGADA_MAX_CACHE_ENTRIES + 1) * (dlen + 3)) return false;
+    /* Shortest possible valid part is "--<bnd>\n\n\n\n" -> dlen + 4 bytes before next delim. */
+    if (blen < (SAGADA_MAX_CACHE_ENTRIES + 1) * (dlen + 4)) return false;
 
-    uint8_t stack_delim[260];
-    uint8_t *delim = (dlen <= (int64_t)sizeof(stack_delim))
-                         ? stack_delim
-                         : (uint8_t *)malloc((size_t)dlen);
-    if (!delim) return true; /* fail closed on OOM */
+    uint8_t delim[SAGADA_MAX_MP_BOUNDARY + 2];
+    uint8_t lps[SAGADA_MAX_MP_BOUNDARY + 2];
     delim[0] = '-';
     delim[1] = '-';
     memcpy(delim + 2, bnd, (size_t)bnd_len);
+    sg_kmp_build(delim, dlen, lps);
 
     int64_t count = 0;
-    bool overflow = false;
-    int64_t pos = sg_find_bytes_in(body, blen, 0, delim, dlen);
+    int64_t pos = sg_kmp_find(body, blen, 0, delim, dlen, lps);
     while (pos >= 0) {
         pos += dlen;
         if (pos + 2 <= blen && body[pos] == '-' && body[pos + 1] == '-') break;
@@ -664,7 +767,7 @@ static bool sg_mp_exceeds_cap(const uint8_t *body, int64_t blen,
         else if (pos < blen && body[pos] == '\n') pos += 1;
         else break;
 
-        int64_t next = sg_find_bytes_in(body, blen, pos, delim, dlen);
+        int64_t next = sg_kmp_find(body, blen, pos, delim, dlen, lps);
         if (next < 0) break;
 
         int64_t part_end = next;
@@ -689,15 +792,12 @@ static bool sg_mp_exceeds_cap(const uint8_t *body, int64_t blen,
         if (has_hsep) {
             count++;
             if (count > SAGADA_MAX_CACHE_ENTRIES) {
-                overflow = true;
-                break;
+                return true;
             }
         }
         pos = next;
     }
-
-    if (delim != stack_delim) free(delim);
-    return overflow;
+    return false;
 }
 
 /* Pre-handler parameter cap check: returns true if within limits, false if any
@@ -717,50 +817,23 @@ bool sagada_req_check_param_limits(uint64_t req_h) {
     }
 
     if (r->body.len >= (SAGADA_MAX_CACHE_ENTRIES * 2 + 1)) {
-        const uint8_t *ct = NULL;
-        int64_t ct_len = 0;
-        for (int64_t i = 0; i < r->headers.len; i++) {
-            if (sg_ieq(r->headers.items[i].key.data, r->headers.items[i].key.len,
-                       (const uint8_t *)"content-type", 12)) {
-                ct = r->headers.items[i].val.data;
-                ct_len = r->headers.items[i].val.len;
-                break;
-            }
-        }
-        if (!ct) {
-            /* No Content-Type header: guard against form-encoded bodies sent without CT. */
-            if (!r->form_parsed && sg_kv_exceeds_cap(r->body.data, r->body.len)) {
+        if (!r->form_parsed && sg_req_is_form_ct_internal(r)) {
+            if (sg_kv_exceeds_cap(r->body.data, r->body.len)) {
                 r->form_overflow = true;
                 r->form_parsed   = true;
                 sg_kv_cache_clear(&r->form_cache);
                 return false;
             }
-        } else {
-            int64_t ms = 0;
-            while (ms < ct_len && (ct[ms] == ' ' || ct[ms] == '\t')) ms++;
-            int64_t me = ms;
-            while (me < ct_len && ct[me] != ';') me++;
-            while (me > ms && (ct[me - 1] == ' ' || ct[me - 1] == '\t')) me--;
-
-            if (!r->form_parsed &&
-                sg_ieq(ct + ms, me - ms, (const uint8_t *)"application/x-www-form-urlencoded", 33)) {
-                if (sg_kv_exceeds_cap(r->body.data, r->body.len)) {
-                    r->form_overflow = true;
-                    r->form_parsed   = true;
-                    sg_kv_cache_clear(&r->form_cache);
+        }
+        if (!r->mp_parsed) {
+            const uint8_t *bnd = NULL;
+            int64_t bnd_len = 0;
+            if (sg_req_multipart_boundary_internal(r, &bnd, &bnd_len)) {
+                if (sg_mp_exceeds_cap(r->body.data, r->body.len, bnd, bnd_len)) {
+                    r->mp_overflow = true;
+                    r->mp_parsed   = true;
+                    sg_mp_cache_clear(&r->mp_cache);
                     return false;
-                }
-            }
-            if (!r->mp_parsed) {
-                const uint8_t *bnd = NULL;
-                int64_t bnd_len = 0;
-                if (sg_extract_ct_boundary(ct, ct_len, &bnd, &bnd_len)) {
-                    if (sg_mp_exceeds_cap(r->body.data, r->body.len, bnd, bnd_len)) {
-                        r->mp_overflow = true;
-                        r->mp_parsed   = true;
-                        sg_mp_cache_clear(&r->mp_cache);
-                        return false;
-                    }
                 }
             }
         }
