@@ -244,7 +244,7 @@ fn conn_queue_protocol_error(c: ConnState&, status_code: i64) {
 }
 
 fn conn_wait_readable(c: ConnState, timeout_ms: i64) -> baguio::PollStep {
-    var spec = baguio::select_new();
+    var spec = baguio::select_biased();
     baguio::on_readable(spec, c.stream);
     if c.cancel.handle != 0 {
         baguio::on_cancel(spec, c.cancel);
@@ -256,7 +256,7 @@ fn conn_wait_readable(c: ConnState, timeout_ms: i64) -> baguio::PollStep {
 }
 
 fn conn_wait_writable(c: ConnState) -> baguio::PollStep {
-    var spec = baguio::select_new();
+    var spec = baguio::select_biased();
     baguio::on_writable(spec, c.stream);
     if c.cancel.handle != 0 {
         baguio::on_cancel(spec, c.cancel);
@@ -542,7 +542,7 @@ fn step_http_task<H, M>(frame: HttpTask&, ev: baguio::Event) -> baguio::PollStep
                                                     s.cancel, s.tracker, s.metrics);
                         baguio::coro_spawn<HttpTask>(s.crt, HttpTask.Conn { c: c });
                     } else if st == baguio::IO_WOULD_BLOCK {
-                        var spec = baguio::select_new();
+                        var spec = baguio::select_biased();
                         baguio::on_readable(spec, s.unix_listener);
                         baguio::on_cancel(spec, s.cancel);
                         frame = HttpTask.Accept { s: s };
@@ -560,7 +560,7 @@ fn step_http_task<H, M>(frame: HttpTask&, ev: baguio::Event) -> baguio::PollStep
                                                s.cancel, s.tracker, s.metrics);
                         baguio::coro_spawn<HttpTask>(s.crt, HttpTask.Conn { c: c });
                     } else if st == baguio::IO_WOULD_BLOCK {
-                        var spec = baguio::select_new();
+                        var spec = baguio::select_biased();
                         baguio::on_readable(spec, s.listener);
                         baguio::on_cancel(spec, s.cancel);
                         frame = HttpTask.Accept { s: s };
@@ -641,7 +641,7 @@ enum AsyncHttpTask<C> {
 // Wrap a coroutine's yielded Wait with an absolute request timeout deadline (via baguio::Select).
 fn wrap_wait_with_deadline(w: baguio::Wait, deadline_ns: i64) -> baguio::Wait, bool {
     if deadline_ns <= 0 { return w, false; }
-    var spec = baguio::select_new();
+    var spec = baguio::select_biased();
     var wrapped = true;
     match w {
         IoReadable r    => { baguio::on_readable(spec, r.io); },
@@ -701,7 +701,7 @@ fn step_async_http_task<C, Mk, M>(frame: AsyncHttpTask<C>&, ev: baguio::Event) -
                                                     s.cancel, s.tracker, s.metrics);
                         baguio::coro_spawn<AsyncHttpTask<C>>(s.crt, AsyncHttpTask<C>.Conn { c: c });
                     } else if st == baguio::IO_WOULD_BLOCK {
-                        var spec = baguio::select_new();
+                        var spec = baguio::select_biased();
                         baguio::on_readable(spec, s.unix_listener);
                         baguio::on_cancel(spec, s.cancel);
                         frame = AsyncHttpTask<C>.Accept { s: s };
@@ -719,7 +719,7 @@ fn step_async_http_task<C, Mk, M>(frame: AsyncHttpTask<C>&, ev: baguio::Event) -
                                                s.cancel, s.tracker, s.metrics);
                         baguio::coro_spawn<AsyncHttpTask<C>>(s.crt, AsyncHttpTask<C>.Conn { c: c });
                     } else if st == baguio::IO_WOULD_BLOCK {
-                        var spec = baguio::select_new();
+                        var spec = baguio::select_biased();
                         baguio::on_readable(spec, s.listener);
                         baguio::on_cancel(spec, s.cancel);
                         frame = AsyncHttpTask<C>.Accept { s: s };
@@ -1288,7 +1288,7 @@ fn step_h2c_task<H, M>(frame: H2cTask&, ev: baguio::Event) -> baguio::PollStep {
                                          s.cancel, s.tracker, s.metrics);
                     baguio::coro_spawn<H2cTask>(s.crt, H2cTask.Conn { c: c });
                 } else if st == baguio::IO_WOULD_BLOCK {
-                    var spec = baguio::select_new();
+                    var spec = baguio::select_biased();
                     baguio::on_readable(spec, s.listener);
                     baguio::on_cancel(spec, s.cancel);
                     frame = H2cTask.Accept { s: s };
@@ -1323,7 +1323,7 @@ fn step_h2c_task<H, M>(frame: H2cTask&, ev: baguio::Event) -> baguio::PollStep {
                         h2c_conn_cleanup(c);
                         return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
                     }
-                    var spec = baguio::select_new();
+                    var spec = baguio::select_biased();
                     baguio::on_writable(spec, c.stream);
                     baguio::on_cancel(spec, c.cancel);
                     frame = H2cTask.Conn { c: c };
@@ -1345,7 +1345,7 @@ fn step_h2c_task<H, M>(frame: H2cTask&, ev: baguio::Event) -> baguio::PollStep {
                     continue;
                 }
                 if n == baguio::IO_WOULD_BLOCK {
-                    var spec = baguio::select_new();
+                    var spec = baguio::select_biased();
                     baguio::on_readable(spec, c.stream);
                     if baguio::buf_writer_pending(c.writer) > 0 {
                         baguio::on_writable(spec, c.stream);
@@ -1757,7 +1757,7 @@ fn step_tls_task<H, M>(frame: TlsTask&, ev: baguio::Event) -> baguio::PollStep {
                                                s.cancel, s.tracker, s.metrics);
                     baguio::coro_spawn<TlsTask>(s.crt, TlsTask.Conn { c: c });
                 } else if st == baguio::IO_WOULD_BLOCK {
-                    var spec = baguio::select_new();
+                    var spec = baguio::select_biased();
                     baguio::on_readable(spec, s.listener);
                     baguio::on_cancel(spec, s.cancel);
                     frame = TlsTask.Accept { s: s };
@@ -1802,7 +1802,7 @@ fn step_tls_task<H, M>(frame: TlsTask&, ev: baguio::Event) -> baguio::PollStep {
                         tls_conn_cleanup(c);
                         return baguio::PollStep { wait: baguio::wait_yield(), suspended: false };
                     }
-                    var spec = baguio::select_new();
+                    var spec = baguio::select_biased();
                     baguio::on_writable(spec, c.stream);
                     baguio::on_cancel(spec, c.cancel);
                     frame = TlsTask.Conn { c: c };
@@ -1860,7 +1860,7 @@ fn step_tls_task<H, M>(frame: TlsTask&, ev: baguio::Event) -> baguio::PollStep {
                     continue;
                 }
                 if n == baguio::IO_WOULD_BLOCK {
-                    var spec = baguio::select_new();
+                    var spec = baguio::select_biased();
                     baguio::on_readable(spec, c.stream);
                     if baguio::buf_writer_pending(c.writer) > 0 {
                         baguio::on_writable(spec, c.stream);
@@ -2055,7 +2055,7 @@ fn step_h3_task<H, M, Wt>(frame: H3Task&, ev: baguio::Event) -> baguio::PollStep
             h3_drain_tx_udp(s);
 
             // 5. Park on baguio::Select (UDP readable | cancel | 20ms QUIC PTO tick)
-            var spec = baguio::select_new();
+            var spec = baguio::select_biased();
             baguio::on_readable(spec, baguio::as_io(s.udp));
             baguio::on_cancel(spec, s.cancel);
             baguio::on_timeout_ms(spec, 20);
