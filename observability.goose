@@ -191,6 +191,73 @@ fn sagada_w3c_format_traceparent(trace_id: const u8[:],
 const W3C_TRACESTATE_MAX_MEMBERS: i64 = 32;
 const W3C_TRACESTATE_MAX_BYTES: i64   = 512;
 
+fn w3c_is_lcalpha(c: u8) -> bool {
+    return c >= 'a' && c <= 'z';
+}
+
+fn w3c_is_key_tail(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '-' || c == '*' || c == '/';
+}
+
+// W3C Trace Context Level 1 §3.3.1.3 key grammar:
+//   simple-key       = lcalpha 0*255( lcalpha / DIGIT / "_" / "-" / "*" / "/" )
+//   multi-tenant-key = tenant-id "@" system-id
+//   tenant-id        = ( lcalpha / DIGIT ) 0*240( lcalpha / DIGIT / "_" / "-" / "*" / "/" )
+//   system-id        = lcalpha 0*13( lcalpha / DIGIT / "_" / "-" / "*" / "/" )
+fn w3c_is_valid_tracestate_key(k: const u8[:]) -> bool {
+    if k.len <= 0 || k.len > 256 { return false; }
+    var at: i64 = -1;
+    var i: i64 = 0;
+    while i < k.len {
+        if k[i] == '@' {
+            if at >= 0 { return false; }
+            at = i;
+        }
+        i += 1;
+    }
+    if at < 0 {
+        if !w3c_is_lcalpha(k[0]) { return false; }
+        i = 1;
+        while i < k.len {
+            if !w3c_is_key_tail(k[i]) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+    let tlen = at;
+    let slen = k.len - at - 1;
+    if tlen <= 0 || tlen > 241 || slen <= 0 || slen > 14 { return false; }
+    if !(w3c_is_lcalpha(k[0]) || (k[0] >= '0' && k[0] <= '9')) { return false; }
+    i = 1;
+    while i < tlen {
+        if !w3c_is_key_tail(k[i]) { return false; }
+        i += 1;
+    }
+    if !w3c_is_lcalpha(k[at + 1]) { return false; }
+    i = at + 2;
+    while i < k.len {
+        if !w3c_is_key_tail(k[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// W3C Trace Context Level 1 §3.3.1.3 value grammar:
+//   value    = 0*255(chr) nblk-chr
+//   chr      = %x20-2B / %x2D-3C / %x3E-7E   (printable ASCII excluding ',' and '=')
+//   nblk-chr = %x21-2B / %x2D-3C / %x3E-7E   (cannot end in space %x20)
+fn w3c_is_valid_tracestate_value(v: const u8[:]) -> bool {
+    if v.len <= 0 || v.len > 256 { return false; }
+    var i: i64 = 0;
+    while i < v.len {
+        let c = v[i];
+        if c < 0x20 || c > 0x7E || c == ',' || c == '=' { return false; }
+        i += 1;
+    }
+    return v[v.len - 1] != ' ';
+}
+
 fn w3c_tracestate_has_key(list: const u8[:], key: const u8[:]) -> bool {
     var i: i64 = 0;
     while i < list.len {
@@ -207,9 +274,9 @@ fn w3c_tracestate_has_key(list: const u8[:], key: const u8[:]) -> bool {
 }
 
 // Normalize a raw (possibly multi-header combined) W3C `tracestate` list:
-// strips OWS/empty elements, deduplicates keys (leftmost wins), and enforces
-// the W3C Trace Context Level 1 limits (<= 32 members and <= 512 bytes total,
-// dropping excess members from the right).
+// strips OWS/empty elements, validates W3C key/value grammar, deduplicates keys
+// (leftmost wins), and enforces W3C Trace Context Level 1 limits (<= 32 members
+// and <= 512 bytes total, dropping excess members from the right).
 fn w3c_tracestate_normalize(raw: const u8[:], out: u8[>..]&) {
     let base = out.len;
     var entries: i64 = 0;
@@ -227,10 +294,10 @@ fn w3c_tracestate_normalize(raw: const u8[:], out: u8[>..]&) {
         var eq = start;
         while eq < end && raw[eq] != '=' { eq += 1; }
         if eq <= start || eq >= end { continue; }
-        let klen = eq - start;
-        let vlen = end - eq - 1;
-        if klen > 256 || vlen > 256 { continue; }
-        if w3c_tracestate_has_key(out[base..], raw[start..eq]) { continue; }
+        let k = raw[start..eq];
+        let v = raw[eq + 1..end];
+        if !w3c_is_valid_tracestate_key(k) || !w3c_is_valid_tracestate_value(v) { continue; }
+        if w3c_tracestate_has_key(out[base..], k) { continue; }
 
         let cur_len = out.len - base;
         let add_len = (if entries > 0 { 1 } else { 0 }) + (end - start);
@@ -247,7 +314,7 @@ fn sagada_w3c_tracestate_upsert(existing: const u8[:],
                                 vendor_key: const u8[:],
                                 vendor_val: const u8[:],
                                 out: u8[>..]&) {
-    if vendor_key.len <= 0 || vendor_val.len <= 0 {
+    if !w3c_is_valid_tracestate_key(vendor_key) || !w3c_is_valid_tracestate_value(vendor_val) {
         if existing.len > 0 { w3c_tracestate_normalize(existing, out); }
         return;
     }

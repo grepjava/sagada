@@ -112,20 +112,24 @@ void     sagada_req_chk_set(uint64_t req_h, int64_t state, int64_t rem, sagada_b
 /* Parse-once query / form / multipart caches */
 bool     sagada_req_qcache_ready(uint64_t req_h);
 void     sagada_req_qcache_mark_ready(uint64_t req_h);
-void     sagada_req_qcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val);
+bool     sagada_req_qcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val);
+bool     sagada_req_qcache_overflow(uint64_t req_h);
 int64_t  sagada_req_qcache_count(uint64_t req_h);
 int64_t  sagada_req_qcache_count_for(uint64_t req_h, sagada_bytes_t key);
 bool     sagada_req_qcache_get_at(uint64_t req_h, sagada_bytes_t key, int64_t idx, gs_rref out);
 
 bool     sagada_req_fcache_ready(uint64_t req_h);
 void     sagada_req_fcache_mark_ready(uint64_t req_h);
-void     sagada_req_fcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val);
+bool     sagada_req_fcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val);
+bool     sagada_req_fcache_overflow(uint64_t req_h);
 bool     sagada_req_fcache_get(uint64_t req_h, sagada_bytes_t key, gs_rref out);
 
 bool     sagada_req_mcache_ready(uint64_t req_h);
 void     sagada_req_mcache_mark_ready(uint64_t req_h);
-void     sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_bytes_t filename,
+bool     sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_bytes_t filename,
                                 sagada_bytes_t ct, int64_t data_off, int64_t data_len);
+bool     sagada_req_mcache_overflow(uint64_t req_h);
+bool     sagada_req_any_cache_overflow(uint64_t req_h);
 int64_t  sagada_req_mcache_count(uint64_t req_h);
 bool     sagada_req_mcache_name(uint64_t req_h, int64_t idx, gs_rref out);
 bool     sagada_req_mcache_filename(uint64_t req_h, int64_t idx, gs_rref out);
@@ -367,6 +371,7 @@ void     sagada_bufbag_set_i64(uint64_t bag_h, int64_t idx, int64_t val);
  * ========================================================================== */
 
 bool     sagada_random_bytes(int64_t n, gs_rref out);
+bool     sagada_hash_seed(uint64_t *k0_out, uint64_t *k1_out);
 void     sagada_sha256(sagada_bytes_t data, gs_rref out);
 void     sagada_hmac_sha256(sagada_bytes_t key, sagada_bytes_t data, gs_rref out);
 bool     sagada_aead_seal(sagada_bytes_t key32, sagada_bytes_t nonce12,

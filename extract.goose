@@ -133,6 +133,16 @@ fn query_param_at(ctx: Context, key: const u8[:], idx: i64) -> u8[>..], bool {
     return out, ok;
 }
 
+fn query_overflow(ctx: Context) -> bool {
+    http_ensure_query_cache(ctx.req.handle);
+    return sagada_req_qcache_overflow(ctx.req.handle);
+}
+
+fn extract_query_check(ctx: Context) -> i64 {
+    if query_overflow(ctx) { return STATUS_PAYLOAD_TOO_LARGE; }
+    return STATUS_OK;
+}
+
 // ============================================================================
 // Header, Auth & Cookie Extractors
 // ============================================================================
@@ -427,6 +437,26 @@ fn multipart_data(ctx: Context, idx: i64) -> u8[>..], bool {
     var out: u8[>..] = [];
     let ok = sagada_req_multipart_data(ctx.req.handle, idx, out);
     return out, ok;
+}
+
+fn form_overflow(ctx: Context) -> bool {
+    http_ensure_form_cache(ctx.req.handle);
+    return sagada_req_fcache_overflow(ctx.req.handle);
+}
+
+fn extract_form_check(ctx: Context) -> i64 {
+    if form_overflow(ctx) { return STATUS_PAYLOAD_TOO_LARGE; }
+    return STATUS_OK;
+}
+
+fn multipart_overflow(ctx: Context) -> bool {
+    http_ensure_multipart_cache(ctx.req.handle);
+    return sagada_req_mcache_overflow(ctx.req.handle);
+}
+
+fn extract_multipart_check(ctx: Context) -> i64 {
+    if multipart_overflow(ctx) { return STATUS_PAYLOAD_TOO_LARGE; }
+    return STATUS_OK;
 }
 
 // ============================================================================

@@ -9,7 +9,10 @@ const R_PUBLIC: i64  = 1;
 const R_SECRET: i64  = 2;
 const R_UPLOAD: i64  = 3;
 const R_LIMITED: i64 = 4;
-const R_VARY: i64    = 5;
+const R_VARY: i64             = 5;
+const R_VARY_MULTI_ORIG: i64  = 6;
+const R_VARY_MULTI_STAR: i64  = 7;
+const R_VARY_MULTI_AE: i64    = 8;
 
 const MW_OUTER: i64 = 10;
 const MW_INNER: i64 = 20;
@@ -77,7 +80,25 @@ fn dispatch(ctx: sagada::Context) -> sagada::Response {
         },
         R_UPLOAD  => sagada::text(str("bytes:", sagada::body_len(ctx))),
         R_LIMITED => sagada::text("allowed"),
-        R_VARY    => sagada::with_header(sagada::text("vary-ok"), "Vary", "Accept-Encoding"),
+        R_VARY => sagada::with_header(sagada::text("vary-ok"), "Vary", "Accept-Encoding"),
+        R_VARY_MULTI_ORIG => {
+            var body: u8[>..] = [];
+            for _ in 100 { body.append("multi-orig-compressible-"); }
+            let r = sagada::append_header(sagada::text(body[..]), "Vary", "Accept-Language");
+            return sagada::append_header(r, "Vary", "Origin");
+        },
+        R_VARY_MULTI_STAR => {
+            var body: u8[>..] = [];
+            for _ in 100 { body.append("multi-star-compressible-"); }
+            let r = sagada::append_header(sagada::text(body[..]), "Vary", "Accept-Language");
+            return sagada::append_header(r, "Vary", "*");
+        },
+        R_VARY_MULTI_AE => {
+            var body: u8[>..] = [];
+            for _ in 100 { body.append("compressible-payload-text-"); }
+            let r = sagada::append_header(sagada::text(body[..]), "Vary", "Accept-Language");
+            return sagada::append_header(r, "Vary", "Accept-Encoding");
+        },
         _         => sagada::not_found("nope"),
     }
 }
@@ -207,6 +228,7 @@ fn main() {
         let ao, ao_ok = sagada::resp_header(rp, "Access-Control-Allow-Origin");
         assert(ao_ok && ao[..] == "*");
         assert(!sagada::resp_has_header(rp, "Access-Control-Allow-Credentials"));
+        assert(!sagada::resp_has_header(rp, "Vary"));
         sagada::request_destroy(req_pre);
         sagada::response_destroy(rp);
 
@@ -217,6 +239,9 @@ fn main() {
         let ao2, ao2_ok = sagada::resp_header(rn, "Access-Control-Allow-Origin");
         assert(ao2_ok && ao2[..] == "*");
         assert(!sagada::resp_has_header(rn, "Access-Control-Allow-Credentials"));
+        // Wildcard CORS must NOT append `Origin` to `Vary`!
+        let v_wc, v_wc_ok = sagada::resp_header(rn, "Vary");
+        assert(v_wc_ok && v_wc[..] == "Accept-Encoding");
         sagada::request_destroy(req_norm);
         sagada::response_destroy(rn);
         sagada::router_destroy(app_wc);
@@ -301,6 +326,48 @@ fn main() {
         sagada::request_destroy(r_ev_req);
         sagada::response_destroy(r_ev);
         sagada::router_destroy(app_multi);
+
+        // 7e. Multi-line `Vary` merging: scans ALL Vary headers before appending
+        let app_vm = sagada::router_new();
+        let _ = sagada::get(app_vm, "/mo", R_VARY_MULTI_ORIG);
+        let _ = sagada::get(app_vm, "/ms", R_VARY_MULTI_STAR);
+        let _ = sagada::get(app_vm, "/mae", R_VARY_MULTI_AE);
+        sagada::layer_compression(app_vm);
+        sagada::layer_cors(app_vm, "https://trusted.example", "GET", "Content-Type", "", false, 600);
+
+        // Existing second header `Vary: Origin` must prevent duplicating `Origin` onto first `Vary: Accept-Language`
+        let req_mo = sagada::test_req_new(sagada::METHOD_GET, "/mo", "");
+        sagada::test_req_header(req_mo, "Origin", "https://trusted.example");
+        let r_mo = sagada::oneshot_req(app_vm, req_mo, dispatch);
+        assert(sagada::resp_status(r_mo) == 200);
+        let v_mo, v_mo_ok = sagada::resp_header(r_mo, "Vary");
+        // First Vary line has Accept-Encoding appended by compression, NOT Origin (already on line 2)
+        assert(v_mo_ok && v_mo[..] == "Accept-Language, Accept-Encoding");
+        sagada::request_destroy(req_mo);
+        sagada::response_destroy(r_mo);
+
+        // Existing second header `Vary: *` suppresses both CORS and compression Vary appends
+        let req_ms = sagada::test_req_new(sagada::METHOD_GET, "/ms", "");
+        sagada::test_req_header(req_ms, "Origin", "https://trusted.example");
+        let r_ms = sagada::oneshot_req(app_vm, req_ms, dispatch);
+        assert(sagada::resp_status(r_ms) == 200);
+        let v_ms, v_ms_ok = sagada::resp_header(r_ms, "Vary");
+        assert(v_ms_ok && v_ms[..] == "Accept-Language");
+        sagada::request_destroy(req_ms);
+        sagada::response_destroy(r_ms);
+
+        // Existing second header `Vary: Accept-Encoding` suppresses compression duplicate append
+        let req_mae = sagada::test_req_new(sagada::METHOD_GET, "/mae", "");
+        sagada::test_req_header(req_mae, "Accept-Encoding", "gzip");
+        let r_mae = sagada::oneshot_req(app_vm, req_mae, dispatch);
+        assert(sagada::resp_status(r_mae) == 200);
+        let v_mae, v_mae_ok = sagada::resp_header(r_mae, "Vary");
+        // First Vary line gets Origin (from CORS), NOT a duplicate Accept-Encoding (already on line 2)
+        assert(v_mae_ok && v_mae[..] == "Accept-Language, Origin");
+        sagada::request_destroy(req_mae);
+        sagada::response_destroy(r_mae);
+
+        sagada::router_destroy(app_vm);
     }
 
     print("test_middleware: ALL PASSED!\n");

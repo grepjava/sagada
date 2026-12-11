@@ -690,16 +690,7 @@ fn comp_select_encoding(ae: const u8[:]) -> i64 {
 }
 
 fn comp_append_vary_ae(resp_h: u64) {
-    var vary: u8[>..] = [];
-    if sagada_resp_header_get(resp_h, "Vary", vary) && vary.len > 0 {
-        if !http_contains_token_ci(vary[..], "*") &&
-           !http_contains_token_ci(vary[..], "accept-encoding") {
-            vary.append(", Accept-Encoding");
-            sagada_resp_set_header(resp_h, "Vary", vary[..]);
-        }
-    } else {
-        sagada_resp_set_header(resp_h, "Vary", "Accept-Encoding");
-    }
+    http_resp_append_vary(resp_h, "Accept-Encoding");
 }
 
 fn apply_compression_layer(req_h: u64, resp_h: u64, min_bytes: i64) {

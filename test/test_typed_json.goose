@@ -138,6 +138,16 @@ struct BoundedNine {
     uuid36: u8[..36],
 }
 
+struct CustomCapBox {
+    s65: sagada::JsonStr<u8[..65]>,
+    s101: sagada::JsonStr<u8[..101]>,
+    b101: sagada::JsonBytes<u8[101]>,
+}
+
+root struct NestedAddrBatch {
+    rows: Address[>..],
+}
+
 // Custom type whose json_read overload intentionally does NOT know about `st.measure_only`
 struct HexByte {
     val: u8 = 0,
@@ -842,6 +852,132 @@ fn test_codec_security_and_edge_cases() {
         assert(sagada::json_from_bytes(enc[..], out9, err));
         assert(out9.tag9[..] == "123456789");
         assert(out9.uuid36[..] == "550e8400-e29b-41d4-a716-446655440000");
+    }
+
+    // 14. Duplicate unknown-key error messages sanitize NUL, newline, quotes, lone surrogates, and long keys
+    {
+        var addr = Address { .. };
+        // NUL + newline + quote + backslash in unknown key
+        let j_ctrl = "{\"a\\u0000b\\nc\\\"d\\\\e\":1,\"a\\u0000b\\nc\\\"d\\\\e\":2,\"zip\":\"10001\"}";
+        assert(!sagada::json_from_bytes(j_ctrl, addr, err));
+        assert(err[..] == "a\\u0000b\\nc\\\"d\\\\e: duplicate field");
+        for i in err.len {
+            assert(err[i] >= 0x20 && err[i] <= 0x7E);
+        }
+
+        // Lone surrogate `\uD800` produces invalid UTF-8 bytes in raw decoded key -> escaped as \xXX, valid ASCII error
+        let j_surr = "{\"x\\uD800y\":1,\"x\\uD800y\":2,\"zip\":\"10001\"}";
+        assert(!sagada::json_from_bytes(j_surr, addr, err));
+        assert(contains_substr(err[..], ": duplicate field"));
+        assert(contains_substr(err[..], "\\x"));
+        for i in err.len {
+            assert(err[i] >= 0x20 && err[i] <= 0x7E);
+        }
+
+        // Very long (>128 B) duplicate unknown key is truncated with `...`
+        var long_j: u8[>..] = [];
+        long_j.append("{\"");
+        for _ in 200 { long_j.push('z'); }
+        long_j.append("\":1,\"");
+        for _ in 200 { long_j.push('z'); }
+        long_j.append("\":2,\"zip\":\"10001\"}");
+        assert(!sagada::json_from_bytes(long_j[..], addr, err));
+        assert(contains_substr(err[..], "...: duplicate field"));
+        assert(err.len < 180);
+    }
+
+    // 15. Arbitrary `u8[..K]` and `u8[N]` capacities via `JsonStr<S>` and `JsonBytes<B>` round-trip cleanly
+    {
+        var c = CustomCapBox { .. };
+        c.s65.value = "sixty-five-cap-string";
+        c.s101.value = "one-hundred-one-cap-string";
+        c.b101.value[0] = 7;
+        c.b101.value[50] = 42;
+        c.b101.value[100] = 255;
+        let enc = sagada::json_to_string(c);
+        assert(contains_substr(enc[..], "\"s65\":\"sixty-five-cap-string\""));
+        assert(contains_substr(enc[..], "\"s101\":\"one-hundred-one-cap-string\""));
+        assert(contains_substr(enc[..], "\"b101\":[7,"));
+
+        var dec = CustomCapBox { .. };
+        assert(sagada::json_from_bytes(enc[..], dec, err));
+        assert(dec.s65.value[..] == "sixty-five-cap-string");
+        assert(dec.s101.value[..] == "one-hundred-one-cap-string");
+        assert(dec.b101.value[0] == 7 && dec.b101.value[50] == 42 && dec.b101.value[100] == 255);
+    }
+
+    // 16. Exact IEEE 754 binary32 overflow midpoint (no f64 double-rounding false rejection)
+    {
+        var fb = FloatBox { .. };
+        // Strictly below exact midpoint (2^25 - 1) * 2^103 = 340282356779733661637539395458142568448 -> rounds to ±FLT_MAX
+        assert(sagada::json_from_bytes("{\"a\":340282356779733661637539395458142568447.9,\"b\":1.0}", fb, err));
+        assert((fb.a as f64) > 3.4028234e38 && (fb.a as f64) < 3.4028235e38);
+        assert(sagada::json_from_bytes("{\"a\":-340282356779733661637539395458142568447.99,\"b\":1.0}", fb, err));
+        assert((fb.a as f64) < -3.4028234e38 && (fb.a as f64) > -3.4028235e38);
+        assert(sagada::json_from_bytes("{\"a\":3.402823567797336616375393954581425684479e38,\"b\":1.0}", fb, err));
+        assert((fb.a as f64) > 3.4028234e38);
+        assert(sagada::json_from_bytes("{\"a\":0.3402823567797336616375393954581425684479e39,\"b\":1.0}", fb, err));
+        assert((fb.a as f64) > 3.4028234e38);
+
+        // At or above exact midpoint -> rounds to even (+inf / -inf) -> rejected as 422 range error
+        assert(!sagada::json_from_bytes("{\"a\":340282356779733661637539395458142568448,\"b\":1.0}", fb, err));
+        assert(err[..] == "a: float out of range for f32");
+        assert(!sagada::json_from_bytes("{\"a\":340282356779733661637539395458142568448.0,\"b\":1.0}", fb, err));
+        assert(err[..] == "a: float out of range for f32");
+        assert(!sagada::json_from_bytes("{\"a\":-340282356779733661637539395458142568448,\"b\":1.0}", fb, err));
+        assert(err[..] == "a: float out of range for f32");
+        assert(!sagada::json_from_bytes("{\"a\":3.40282356779733661637539395458142568448e38,\"b\":1.0}", fb, err));
+        assert(err[..] == "a: float out of range for f32");
+        assert(!sagada::json_from_bytes("{\"a\":340282356779733661637539395458142568448.1,\"b\":1.0}", fb, err));
+        assert(err[..] == "a: float out of range for f32");
+    }
+
+    // 17. Duplicate-key table is budgeted AND unwound per object (LIFO cleanup)
+    {
+        // Flat object with 500 unknown keys exceeds a tiny 2 KiB allocation budget
+        var flat: u8[>..] = [];
+        flat.append("{\"zip\":\"10001\"");
+        for i in 500 {
+            flat.append(",\"u");
+            format(flat, i);
+            flat.append("\":1");
+        }
+        flat.push('}');
+        var addr = Address { .. };
+        assert(!sagada::json_from_bytes_limited(flat[..], 2048, addr, err));
+        assert(contains_substr(err[..], "decoded allocation budget exceeded"));
+
+        // Array of 200 sibling objects each with 20 unknown keys: keys unwind at each object exit,
+        // so peak unknown-key storage stays tiny (~20 keys) instead of 4,000 keys!
+        var batch_j: u8[>..] = [];
+        batch_j.append("{\"p_unk\":1,\"rows\":[");
+        for r_i in 200 {
+            if r_i > 0 { batch_j.push(','); }
+            batch_j.append("{\"zip\":\"10001\"");
+            for k_i in 20 {
+                batch_j.append(",\"k");
+                format(batch_j, k_i);
+                batch_j.append("\":1");
+            }
+            batch_j.push('}');
+        }
+        batch_j.append("]}");
+        var nb = NestedAddrBatch { .. };
+        // Budget 32 KiB: enough for 200 Address structs (~8 KiB) + 21 live unknown keys, NOT 4,000 keys (~100+ KiB)
+        assert(sagada::json_from_bytes_limited(batch_j[..], 32768, nb, err));
+        assert(nb.rows.len == 200);
+
+        // Parent unknown key duplicate AFTER child objects exited (even after child caused rehash) is still caught!
+        var parent_dup: u8[>..] = [];
+        parent_dup.append("{\"p_unk\":1,\"rows\":[{\"zip\":\"10001\"");
+        for k_i in 100 {
+            parent_dup.append(",\"c");
+            format(parent_dup, k_i);
+            parent_dup.append("\":1");
+        }
+        parent_dup.append("}],\"p_unk\":2}");
+        assert(!sagada::json_from_bytes(parent_dup[..], nb, err));
+        assert(err[..] == "p_unk: duplicate field");
     }
 }
 

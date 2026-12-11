@@ -143,20 +143,24 @@ extern fn sagada_req_chk_set(req_h: u64, state: i64, rem: i64, line: const u8[:]
 
 extern fn sagada_req_qcache_ready(req_h: u64) -> bool;
 extern fn sagada_req_qcache_mark_ready(req_h: u64);
-extern fn sagada_req_qcache_push(req_h: u64, key: const u8[:], val: const u8[:]);
+extern fn sagada_req_qcache_push(req_h: u64, key: const u8[:], val: const u8[:]) -> bool;
+extern fn sagada_req_qcache_overflow(req_h: u64) -> bool;
 extern fn sagada_req_qcache_count(req_h: u64) -> i64;
 extern fn sagada_req_qcache_count_for(req_h: u64, key: const u8[:]) -> i64;
 extern fn sagada_req_qcache_get_at(req_h: u64, key: const u8[:], idx: i64, out: u8[>..]&) -> bool;
 
 extern fn sagada_req_fcache_ready(req_h: u64) -> bool;
 extern fn sagada_req_fcache_mark_ready(req_h: u64);
-extern fn sagada_req_fcache_push(req_h: u64, key: const u8[:], val: const u8[:]);
+extern fn sagada_req_fcache_push(req_h: u64, key: const u8[:], val: const u8[:]) -> bool;
+extern fn sagada_req_fcache_overflow(req_h: u64) -> bool;
 extern fn sagada_req_fcache_get(req_h: u64, key: const u8[:], out: u8[>..]&) -> bool;
 
 extern fn sagada_req_mcache_ready(req_h: u64) -> bool;
 extern fn sagada_req_mcache_mark_ready(req_h: u64);
 extern fn sagada_req_mcache_push(req_h: u64, name: const u8[:], filename: const u8[:],
-                                 ct: const u8[:], data_off: i64, data_len: i64);
+                                 ct: const u8[:], data_off: i64, data_len: i64) -> bool;
+extern fn sagada_req_mcache_overflow(req_h: u64) -> bool;
+extern fn sagada_req_any_cache_overflow(req_h: u64) -> bool;
 extern fn sagada_req_mcache_count(req_h: u64) -> i64;
 extern fn sagada_req_mcache_name(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
 extern fn sagada_req_mcache_filename(req_h: u64, idx: i64, out: u8[>..]&) -> bool;
@@ -968,7 +972,7 @@ fn http_ensure_query_cache(req_h: u64) {
             } else {
                 sagada_url_decode(src[i..amp], true, dk);
             }
-            sagada_req_qcache_push(req_h, dk[..], dv[..]);
+            if !sagada_req_qcache_push(req_h, dk[..], dv[..]) { break; }
         }
         i = amp + 1;
     }
@@ -1001,7 +1005,7 @@ fn http_ensure_form_cache(req_h: u64) {
             } else {
                 sagada_url_decode(src[i..amp], true, dk);
             }
-            sagada_req_fcache_push(req_h, dk[..], dv[..]);
+            if !sagada_req_fcache_push(req_h, dk[..], dv[..]) { break; }
         }
         i = amp + 1;
     }
@@ -1011,6 +1015,7 @@ fn http_ensure_form_cache(req_h: u64) {
 fn sagada_req_query_count(req_h: u64) -> i64 {
     if req_h == 0 { return 0; }
     http_ensure_query_cache(req_h);
+    if sagada_req_qcache_overflow(req_h) { return -1; }
     return sagada_req_qcache_count(req_h);
 }
 
@@ -1216,7 +1221,7 @@ fn http_ensure_multipart_cache(req_h: u64) {
             }
             let dstart = hsep + hsep_len;
             let dlen = if part_end > dstart { part_end - dstart } else { 0 };
-            sagada_req_mcache_push(req_h, pname[..], pfile[..], pct[..], dstart, dlen);
+            if !sagada_req_mcache_push(req_h, pname[..], pfile[..], pct[..], dstart, dlen) { break; }
         }
         pos = next;
     }
@@ -1226,7 +1231,41 @@ fn http_ensure_multipart_cache(req_h: u64) {
 fn sagada_req_multipart_count(req_h: u64) -> i64 {
     if req_h == 0 { return 0; }
     http_ensure_multipart_cache(req_h);
+    if sagada_req_mcache_overflow(req_h) { return -1; }
     return sagada_req_mcache_count(req_h);
+}
+
+// Merge a token into response `Vary` headers, inspecting ALL existing `Vary` lines.
+fn http_resp_append_vary(resp_h: u64, token: const u8[:]) {
+    if resp_h == 0 || token.len == 0 { return; }
+    let hc = sagada_resp_header_count(resp_h);
+    var hk: u8[>..] = [];
+    var hv: u8[>..] = [];
+    var first_val: u8[>..] = [];
+    var has_vary = false;
+    var i: i64 = 0;
+    while i < hc {
+        hk.resize(0);
+        if sagada_resp_header_key_at(resp_h, i, hk) && sagada_ascii_ieq(hk[..], "vary") {
+            hv.resize(0);
+            let _ = sagada_resp_header_val_at(resp_h, i, hv);
+            if http_contains_token_ci(hv[..], "*") || http_contains_token_ci(hv[..], token) {
+                return;
+            }
+            if !has_vary {
+                has_vary = true;
+                first_val.append(hv[..]);
+            }
+        }
+        i += 1;
+    }
+    if has_vary && first_val.len > 0 {
+        first_val.append(", ");
+        first_val.append(token);
+        sagada_resp_set_header(resp_h, "Vary", first_val[..]);
+    } else {
+        sagada_resp_set_header(resp_h, "Vary", token);
+    }
 }
 
 fn sagada_req_multipart_name(req_h: u64, idx: i64, out: u8[>..]&) -> bool {

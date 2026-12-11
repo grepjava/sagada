@@ -476,6 +476,29 @@ fn main() {
         var ts2: u8[>..] = [];
         assert(!sagada::sagada_req_ext_get(req2.handle, "sagada.tracestate", ts2));
         sagada::request_destroy(req2);
+
+        // 4. W3C Trace Context Level 1 §3.3.1.3 tracestate key & value validation
+        let req3 = sagada::test_req_new(sagada::METHOD_GET, "/users/3", "");
+        sagada::test_req_header(req3, "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        sagada::test_req_header(req3, "tracestate", "BadKey=1, 1digit=2, a@b@c=3, @sys=4, ten@=5, ten@123456789012345=6, ok_k=val ue, 1t@sys=ok2, bad_val=x=y, empty_v=, bad_ctrl=a\x01b");
+        sagada::w3c_apply_before(req3.handle);
+        var ts3: u8[>..] = [];
+        assert(sagada::sagada_req_ext_get(req3.handle, "sagada.tracestate", ts3));
+        assert(ts3[..] == "ok_k=val ue,1t@sys=ok2");
+        sagada::request_destroy(req3);
+
+        // w3c_tracestate_upsert rejects invalid keys and values, leaving valid state untouched
+        let base_ts = "ok_k=val ue,1t@sys=ok2";
+        assert(sagada::w3c_tracestate_upsert(base_ts, "BadUpper", "1")[..] == base_ts);
+        assert(sagada::w3c_tracestate_upsert(base_ts, "1bad", "1")[..] == base_ts);
+        assert(sagada::w3c_tracestate_upsert(base_ts, "a@b@c", "1")[..] == base_ts);
+        assert(sagada::w3c_tracestate_upsert(base_ts, "good", "")[..] == base_ts);
+        assert(sagada::w3c_tracestate_upsert(base_ts, "good", "trail ")[..] == base_ts);
+        assert(sagada::w3c_tracestate_upsert(base_ts, "good", "a=b")[..] == base_ts);
+        assert(sagada::w3c_tracestate_upsert(base_ts, "good", "a,b")[..] == base_ts);
+        assert(sagada::w3c_tracestate_upsert(base_ts, "good", "bad\r\n")[..] == base_ts);
+        assert(sagada::w3c_tracestate_upsert(base_ts, "good-k_1*2/3", "v1")[..] == "good-k_1*2/3=v1,ok_k=val ue,1t@sys=ok2");
+        assert(sagada::w3c_tracestate_upsert(base_ts, "9tenant@sys_1", "v2")[..] == "9tenant@sys_1=v2,ok_k=val ue,1t@sys=ok2");
     }
 
     print("test_observability: PASS (Prometheus /metrics + baguio PollHistogram + W3C traceparent/tracestate + JSON logs)\n");

@@ -82,10 +82,13 @@ typedef struct {
 
     /* Parse-once compact arena caches for query, form, and multipart extractors */
     bool             query_parsed;
+    bool             query_overflow;
     sg_kv_cache_t    query_cache;
     bool             form_parsed;
+    bool             form_overflow;
     sg_kv_cache_t    form_cache;
     bool             mp_parsed;
+    bool             mp_overflow;
     sg_mp_cache_t    mp_cache;
 
     /* Cross-yield incremental HTTP/1.1 head & chunked buffers */
@@ -184,7 +187,8 @@ static void sg_req_split_target(sg_request_t *r, const uint8_t *target, int64_t 
         sg_buf_set(&r->path, target, len);
         sg_buf_clear(&r->raw_query);
     }
-    r->query_parsed = false;
+    r->query_parsed   = false;
+    r->query_overflow = false;
     sg_kv_cache_clear(&r->query_cache);
 }
 
@@ -219,11 +223,14 @@ void sagada_req_reset(uint64_t req_h) {
     sg_kv_list_clear(&r->params);
     sg_kv_list_clear(&r->ext_str);
     sg_kv_i64_list_clear(&r->ext_i64);
-    r->query_parsed = false;
+    r->query_parsed   = false;
+    r->query_overflow = false;
     sg_kv_cache_clear(&r->query_cache);
-    r->form_parsed  = false;
+    r->form_parsed    = false;
+    r->form_overflow  = false;
     sg_kv_cache_clear(&r->form_cache);
-    r->mp_parsed    = false;
+    r->mp_parsed      = false;
+    r->mp_overflow    = false;
     sg_mp_cache_clear(&r->mp_cache);
     sg_buf_clear(&r->head_acc);
     r->chk_state = 0;
@@ -291,8 +298,9 @@ void sagada_req_add_header(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t va
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
     sg_kv_list_push(&r->headers, key.data, key.len,
                     val.data ? val.data : (const uint8_t *)"", val.len);
-    if (r->mp_parsed) {
-        r->mp_parsed = false;
+    if (r->mp_parsed || r->mp_overflow) {
+        r->mp_parsed   = false;
+        r->mp_overflow = false;
         sg_mp_cache_clear(&r->mp_cache);
     }
 }
@@ -306,12 +314,14 @@ int64_t sagada_req_append_body(uint64_t req_h, sagada_bytes_t data, int64_t max_
     }
     if (data.len > 0 && data.data) {
         if (!sg_buf_append(&r->body, data.data, data.len)) return -500;
-        if (r->form_parsed) {
-            r->form_parsed = false;
+        if (r->form_parsed || r->form_overflow) {
+            r->form_parsed   = false;
+            r->form_overflow = false;
             sg_kv_cache_clear(&r->form_cache);
         }
-        if (r->mp_parsed) {
-            r->mp_parsed = false;
+        if (r->mp_parsed || r->mp_overflow) {
+            r->mp_parsed   = false;
+            r->mp_overflow = false;
             sg_mp_cache_clear(&r->mp_cache);
         }
     }
@@ -376,12 +386,22 @@ void sagada_req_qcache_mark_ready(uint64_t req_h) {
     if (req_h) ((sg_request_t *)(uintptr_t)req_h)->query_parsed = true;
 }
 
-void sagada_req_qcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val) {
-    if (!req_h) return;
+bool sagada_req_qcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val) {
+    if (!req_h) return false;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
-    sg_kv_cache_push(&r->query_cache,
-                     key.data ? key.data : (const uint8_t *)"", key.len,
-                     val.data ? val.data : (const uint8_t *)"", val.len);
+    if (r->query_overflow) return false;
+    if (!sg_kv_cache_push(&r->query_cache,
+                          key.data ? key.data : (const uint8_t *)"", key.len,
+                          val.data ? val.data : (const uint8_t *)"", val.len)) {
+        r->query_overflow = true;
+        sg_kv_cache_clear(&r->query_cache);
+        return false;
+    }
+    return true;
+}
+
+bool sagada_req_qcache_overflow(uint64_t req_h) {
+    return req_h ? ((sg_request_t *)(uintptr_t)req_h)->query_overflow : false;
 }
 
 int64_t sagada_req_qcache_count(uint64_t req_h) {
@@ -428,12 +448,22 @@ void sagada_req_fcache_mark_ready(uint64_t req_h) {
     if (req_h) ((sg_request_t *)(uintptr_t)req_h)->form_parsed = true;
 }
 
-void sagada_req_fcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val) {
-    if (!req_h) return;
+bool sagada_req_fcache_push(uint64_t req_h, sagada_bytes_t key, sagada_bytes_t val) {
+    if (!req_h) return false;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
-    sg_kv_cache_push(&r->form_cache,
-                     key.data ? key.data : (const uint8_t *)"", key.len,
-                     val.data ? val.data : (const uint8_t *)"", val.len);
+    if (r->form_overflow) return false;
+    if (!sg_kv_cache_push(&r->form_cache,
+                          key.data ? key.data : (const uint8_t *)"", key.len,
+                          val.data ? val.data : (const uint8_t *)"", val.len)) {
+        r->form_overflow = true;
+        sg_kv_cache_clear(&r->form_cache);
+        return false;
+    }
+    return true;
+}
+
+bool sagada_req_fcache_overflow(uint64_t req_h) {
+    return req_h ? ((sg_request_t *)(uintptr_t)req_h)->form_overflow : false;
 }
 
 bool sagada_req_fcache_get(uint64_t req_h, sagada_bytes_t key, gs_rref out) {
@@ -458,21 +488,30 @@ void sagada_req_mcache_mark_ready(uint64_t req_h) {
     if (req_h) ((sg_request_t *)(uintptr_t)req_h)->mp_parsed = true;
 }
 
-void sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_bytes_t filename,
+bool sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_bytes_t filename,
                             sagada_bytes_t ct, int64_t data_off, int64_t data_len) {
-    if (!req_h) return;
+    if (!req_h) return false;
     sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
-    if (r->mp_cache.len >= SAGADA_MAX_CACHE_ENTRIES) return;
+    if (r->mp_overflow) return false;
     int64_t nlen = (name.data && name.len > 0) ? name.len : 0;
     int64_t flen = (filename.data && filename.len > 0) ? filename.len : 0;
     int64_t clen = (ct.data && ct.len > 0) ? ct.len : 0;
-    if (nlen > (int64_t)UINT32_MAX || flen > (int64_t)UINT32_MAX || clen > (int64_t)UINT32_MAX) return;
-    if (r->mp_cache.arena.len > (int64_t)UINT32_MAX - nlen - flen - clen) return;
+    if (r->mp_cache.len >= SAGADA_MAX_CACHE_ENTRIES ||
+        nlen > (int64_t)UINT32_MAX || flen > (int64_t)UINT32_MAX || clen > (int64_t)UINT32_MAX ||
+        r->mp_cache.arena.len > (int64_t)UINT32_MAX - nlen - flen - clen) {
+        r->mp_overflow = true;
+        sg_mp_cache_clear(&r->mp_cache);
+        return false;
+    }
     if (r->mp_cache.len == r->mp_cache.cap) {
         int64_t ncap = r->mp_cache.cap > 0 ? r->mp_cache.cap * 2 : 8;
         if (ncap > SAGADA_MAX_CACHE_ENTRIES) ncap = SAGADA_MAX_CACHE_ENTRIES;
         sg_mp_span_t *np = (sg_mp_span_t *)realloc(r->mp_cache.items, (size_t)ncap * sizeof(sg_mp_span_t));
-        if (!np) return;
+        if (!np) {
+            r->mp_overflow = true;
+            sg_mp_cache_clear(&r->mp_cache);
+            return false;
+        }
         r->mp_cache.items = np;
         r->mp_cache.cap   = ncap;
     }
@@ -482,18 +521,26 @@ void sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_bytes_t 
     }
     int64_t saved_len = r->mp_cache.arena.len;
     uint32_t name_off = (uint32_t)r->mp_cache.arena.len;
-    if (nlen > 0 && !sg_buf_append(&r->mp_cache.arena, name.data, nlen)) return;
+    if (nlen > 0 && !sg_buf_append(&r->mp_cache.arena, name.data, nlen)) {
+        r->mp_overflow = true;
+        sg_mp_cache_clear(&r->mp_cache);
+        return false;
+    }
     uint32_t fname_off = (uint32_t)r->mp_cache.arena.len;
     if (flen > 0 && !sg_buf_append(&r->mp_cache.arena, filename.data, flen)) {
         r->mp_cache.arena.len = saved_len;
         if (r->mp_cache.arena.data) r->mp_cache.arena.data[saved_len] = 0;
-        return;
+        r->mp_overflow = true;
+        sg_mp_cache_clear(&r->mp_cache);
+        return false;
     }
     uint32_t ct_off = (uint32_t)r->mp_cache.arena.len;
     if (clen > 0 && !sg_buf_append(&r->mp_cache.arena, ct.data, clen)) {
         r->mp_cache.arena.len = saved_len;
         if (r->mp_cache.arena.data) r->mp_cache.arena.data[saved_len] = 0;
-        return;
+        r->mp_overflow = true;
+        sg_mp_cache_clear(&r->mp_cache);
+        return false;
     }
     sg_mp_span_t *p = &r->mp_cache.items[r->mp_cache.len++];
     p->name_off  = name_off;
@@ -504,6 +551,17 @@ void sagada_req_mcache_push(uint64_t req_h, sagada_bytes_t name, sagada_bytes_t 
     p->ct_len    = (uint32_t)clen;
     p->data_off  = data_off;
     p->data_len  = data_len;
+    return true;
+}
+
+bool sagada_req_mcache_overflow(uint64_t req_h) {
+    return req_h ? ((sg_request_t *)(uintptr_t)req_h)->mp_overflow : false;
+}
+
+bool sagada_req_any_cache_overflow(uint64_t req_h) {
+    if (!req_h) return false;
+    sg_request_t *r = (sg_request_t *)(uintptr_t)req_h;
+    return r->query_overflow || r->form_overflow || r->mp_overflow;
 }
 
 int64_t sagada_req_mcache_count(uint64_t req_h) {

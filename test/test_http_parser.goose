@@ -4,6 +4,25 @@ import std;
 import baguio from "../../baguio";
 import sagada from "..";
 
+const R_OVF_FORM: i64  = 1;
+const R_OVF_QUERY: i64 = 2;
+
+fn ovf_dispatch(ctx: sagada::Context) -> sagada::Response {
+    match sagada::handler_id(ctx) {
+        R_OVF_FORM => {
+            let v, ok = sagada::form_param(ctx, "late");
+            if ok { return sagada::text(v[..]); }
+            return sagada::text("missing");
+        },
+        R_OVF_QUERY => {
+            let v, ok = sagada::query_param(ctx, "late");
+            if ok { return sagada::text(v[..]); }
+            return sagada::text("missing");
+        },
+        _ => sagada::not_found("nope"),
+    }
+}
+
 fn main() {
     // 1. Request line + headers + keep-alive + Content-Length
     {
@@ -370,12 +389,13 @@ fn main() {
 
     // 12. Compact single-arena form cache stress + multipart cache invalidation on late header
     {
-        // 100,000 tiny `a&a&...` form pairs must stay bounded and fast
+        // >65,536 form pairs must NOT silently drop late parameters: fail closed + HTTP 413
         var big_form: u8[>..] = [];
         big_form.append("first=ok");
-        for _ in 100000 {
+        for _ in 70000 {
             big_form.append("&a");
         }
+        big_form.append("&late=yes");
         let req_f = sagada::test_req_new(sagada::METHOD_POST, "/form", big_form[..]);
         let ctx_f = sagada::Context {
             req: req_f,
@@ -389,9 +409,63 @@ fn main() {
             cancel: baguio::CancellationToken { .. },
             ..
         };
-        let fv, fok = sagada::form_param(ctx_f, "first");
-        assert(fok && fv[..] == "ok");
+        let _, fok = sagada::form_param(ctx_f, "first");
+        assert(!fok);
+        let _, lok = sagada::form_param(ctx_f, "late");
+        assert(!lok);
+        assert(sagada::form_overflow(ctx_f));
+        assert(sagada::extract_form_check(ctx_f) == sagada::STATUS_PAYLOAD_TOO_LARGE);
         sagada::request_destroy(req_f);
+
+        // Through full HTTP router dispatch: >65,536 form or query entries return HTTP 413,
+        // while exact 65,536 entries succeed and preserve `late=yes`.
+        let app_ovf = sagada::router_new();
+        let _ = sagada::post(app_ovf, "/form", R_OVF_FORM);
+        let _ = sagada::get(app_ovf, "/query", R_OVF_QUERY);
+
+        let r_ovf_f = sagada::test_request(app_ovf, sagada::METHOD_POST, "/form", big_form[..], ovf_dispatch);
+        assert(sagada::resp_status(r_ovf_f) == 413);
+        sagada::response_destroy(r_ovf_f);
+
+        // Exact 65,536 pairs: 65,535 `a&` + `late=yes` -> 200 OK with "yes"
+        var max_form: u8[>..] = [];
+        for _ in 65535 {
+            max_form.append("a&");
+        }
+        max_form.append("late=yes");
+        let r_ok_f = sagada::test_request(app_ovf, sagada::METHOD_POST, "/form", max_form[..], ovf_dispatch);
+        assert(sagada::resp_status(r_ok_f) == 200 && sagada::resp_body(r_ok_f)[..] == "yes");
+        sagada::response_destroy(r_ok_f);
+
+        // >65,536 query params -> query_count == -1, query_overflow == true, HTTP 413
+        var big_q: u8[>..] = [];
+        big_q.append("/query?");
+        for _ in 65536 {
+            big_q.append("a&");
+        }
+        big_q.append("late=yes");
+        let req_q = sagada::test_req_new(sagada::METHOD_GET, big_q[..], "");
+        let ctx_q = sagada::Context {
+            req: req_q,
+            router: sagada::Router { .. },
+            state: sagada::StateStore { .. },
+            metrics: sagada::ServerMetrics { .. },
+            crt: baguio::CoroRuntime { .. },
+            stream: baguio::IoReg { .. },
+            reader: baguio::BufReader { io: baguio::IoReg { .. }, handle: 0 },
+            writer: baguio::BufWriter { io: baguio::IoReg { .. }, handle: 0 },
+            cancel: baguio::CancellationToken { .. },
+            ..
+        };
+        assert(sagada::query_count(ctx_q) == -1);
+        assert(sagada::query_overflow(ctx_q));
+        assert(sagada::extract_query_check(ctx_q) == sagada::STATUS_PAYLOAD_TOO_LARGE);
+        sagada::request_destroy(req_q);
+
+        let r_ovf_q = sagada::test_request(app_ovf, sagada::METHOD_GET, big_q[..], "", ovf_dispatch);
+        assert(sagada::resp_status(r_ovf_q) == 413);
+        sagada::response_destroy(r_ovf_q);
+        sagada::router_destroy(app_ovf);
 
         // Multipart cache invalidated when Content-Type header is added later
         let mp_body = "--B\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nval\r\n--B--\r\n";

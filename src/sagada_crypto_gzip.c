@@ -1,5 +1,5 @@
 /* sagada_crypto_gzip.c — Thin OpenSSL EVP cryptographic & CSPRNG shim:
- *   - CSPRNG (`sg_random_bytes` / `sagada_random_bytes`) via OpenSSL `RAND_bytes`
+ *   - CSPRNG (`sg_random_bytes` / `sagada_random_bytes` / `sagada_hash_seed`) via OpenSSL `RAND_bytes`
  *   - FIPS 180-4 SHA-256 (`sagada_sha256`) via `EVP_Digest`
  *   - RFC 2104 HMAC-SHA256 (`sagada_hmac_sha256`) via `HMAC`
  *   - RFC 8439 ChaCha20-Poly1305 AEAD (`sagada_aead_seal` / `sagada_aead_open`)
@@ -10,6 +10,7 @@
 
 #include "sagada_internal.h"
 
+#include <pthread.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -18,6 +19,35 @@ bool sg_random_bytes(uint8_t *out, size_t n) {
     if (n == 0) return true;
     if (!out || n > (size_t)INT32_MAX) return false;
     return RAND_bytes(out, (int)n) == 1;
+}
+
+static pthread_once_t sg_hash_seed_once = PTHREAD_ONCE_INIT;
+static uint64_t       sg_hash_k0 = 0;
+static uint64_t       sg_hash_k1 = 0;
+static bool           sg_hash_seed_ok = false;
+
+static void sg_init_hash_seed(void) {
+    uint8_t buf[16];
+    if (sg_random_bytes(buf, sizeof(buf))) {
+        memcpy(&sg_hash_k0, buf, 8);
+        memcpy(&sg_hash_k1, buf + 8, 8);
+        if (sg_hash_k0 == 0 && sg_hash_k1 == 0) {
+            sg_hash_k0 = 0x736f6d6570736575ULL;
+        }
+        sg_hash_seed_ok = true;
+    }
+}
+
+bool sagada_hash_seed(uint64_t *k0_out, uint64_t *k1_out) {
+    pthread_once(&sg_hash_seed_once, sg_init_hash_seed);
+    if (!sg_hash_seed_ok) {
+        if (k0_out) *k0_out = 0;
+        if (k1_out) *k1_out = 0;
+        return false;
+    }
+    if (k0_out) *k0_out = sg_hash_k0;
+    if (k1_out) *k1_out = sg_hash_k1;
+    return true;
 }
 
 bool sagada_random_bytes(int64_t n, gs_rref out) {

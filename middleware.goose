@@ -21,20 +21,9 @@ fn no_middleware(ctx: Context, mw_id: i64, phase: i64, res: Response) -> Respons
     return res;
 }
 
-// Merge a token into the response `Vary` header without duplicating existing tokens.
+// Merge a token into the response `Vary` header(s) without duplicating existing tokens.
 fn mw_append_vary(resp_h: u64, token: const u8[:]) {
-    if resp_h == 0 || token.len == 0 { return; }
-    var cur: u8[>..] = [];
-    if sagada_resp_header_get(resp_h, "Vary", cur) && cur.len > 0 {
-        if http_contains_token_ci(cur[..], "*") || http_contains_token_ci(cur[..], token) {
-            return;
-        }
-        cur.append(", ");
-        cur.append(token);
-        sagada_resp_set_header(resp_h, "Vary", cur[..]);
-    } else {
-        sagada_resp_set_header(resp_h, "Vary", token);
-    }
+    http_resp_append_vary(resp_h, token);
 }
 
 fn mw_cors_is_wildcard(allow_origin_cfg: const u8[:]) -> bool {
@@ -119,7 +108,9 @@ fn mw_run_builtin_before(ctx: Context, kind: i64,
                         router_append_i64(age, p_i64);
                         sagada_resp_set_header(resp_h, "Access-Control-Max-Age", age[..]);
                     }
-                    mw_append_vary(resp_h, "Origin");
+                    if !is_star {
+                        mw_append_vary(resp_h, "Origin");
+                    }
                     return Response { handle: resp_h };
                 }
             }
@@ -199,9 +190,6 @@ fn mw_run_builtin_after(ctx: Context, kind: i64,
             }
             if p_bool && !is_star && !sagada_resp_has_header(resp_h, "Access-Control-Allow-Credentials") {
                 sagada_resp_set_header(resp_h, "Access-Control-Allow-Credentials", "true");
-            }
-            if has_origin {
-                mw_append_vary(resp_h, "Origin");
             }
         }
         return;
@@ -294,6 +282,17 @@ fn run_layers_after<M>(ctx: Context, route_id: i64, entered_count: i64,
                        res_in: Response, elapsed_us: i64) -> Response {
     let rh = ctx.router.handle;
     var res = res_in;
+    // Fail closed with 413 if query/form/multipart parameter extraction exceeded the entry cap,
+    // unless the handler already rejected the request with 400 or 413.
+    if res.handle != 0 && sagada_req_any_cache_overflow(ctx.req.handle) {
+        let st = sagada_resp_status(res.handle);
+        if st != STATUS_PAYLOAD_TOO_LARGE && st != STATUS_BAD_REQUEST {
+            let was_head = sagada_resp_is_head_only(res.handle);
+            response_destroy(res);
+            res = payload_too_large("Too many request parameters");
+            if was_head { sagada_resp_set_head_only(res.handle, true); }
+        }
+    }
     var p_i64: i64 = 0;
     var p_u64: u64 = 0;
     var p_bool = false;

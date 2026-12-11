@@ -1031,11 +1031,27 @@ int main(void) {
         assert(sagada_req_mcache_ready(req));
         sagada_req_add_header(req, sb("Content-Type"), sb("multipart/form-data; boundary=X"));
         assert(!sagada_req_mcache_ready(req));
-        for (int i = 0; i < 70000; i++) {
-            sagada_req_qcache_push(req, sb("a"), sb("1"));
+        for (int i = 0; i < 65536; i++) {
+            assert(sagada_req_qcache_push(req, sb("a"), sb("1")));
         }
+        assert(!sagada_req_qcache_overflow(req));
+        assert(!sagada_req_any_cache_overflow(req));
         assert(sagada_req_qcache_count(req) == 65536);
+        /* Entry #65537 must fail closed: set overflow flag and drop partial view */
+        assert(!sagada_req_qcache_push(req, sb("late"), sb("yes")));
+        assert(sagada_req_qcache_overflow(req));
+        assert(sagada_req_any_cache_overflow(req));
+        assert(sagada_req_qcache_count(req) == 0);
+        assert(!sagada_req_qcache_push(req, sb("more"), sb("no")));
+        assert(sagada_req_qcache_count(req) == 0);
         sagada_req_destroy(req);
+
+        /* Per-process SipHash seed must succeed, be non-zero, and stay stable across calls */
+        uint64_t hk0 = 0, hk1 = 0, hk0_b = 0, hk1_b = 0;
+        assert(sagada_hash_seed(&hk0, &hk1));
+        assert((hk0 | hk1) != 0);
+        assert(sagada_hash_seed(&hk0_b, &hk1_b));
+        assert(hk0 == hk0_b && hk1 == hk1_b);
     }
     test_concurrent_router_and_state();
     test_crypto_gzip_engine();
