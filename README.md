@@ -263,12 +263,31 @@ sagada/
 
 ## Benchmarks
 
-Measured on Linux x86\_64 using [`examples/http_bench.goose`](examples/http_bench.goose) (4 `baguio` server worker threads, 64 concurrent HTTP/1.1 keep-alive client coroutines × 500 requests = 32,000 requests per run):
+### Cross-Host vs Axum 0.8.9 (Gigabit Ethernet)
+
+Measured over 1 Gbps Ethernet (`0.37 ms` avg RTT) from a 24-thread Core i9-12900KF load generator (`oha 1.17.0`, 2 s warmup + 10 s measured, 0 errors) against an 8-thread Core i5-8250U server running identical 8-worker **Sagada** (`-O2`, route-enum + `sagada::json<T>` + `IntoResponse`) and **Axum 0.8.9** (`--release`, `serde_json 1.0.157`, `tower-http 0.6.11`):
+
+| Protocol / Workload | Sagada req/s | Axum 0.8.9 req/s | Delta | Sagada / Axum CPU (µs/req) |
+| :--- | ---: | ---: | ---: | :---: |
+| **HTTP/1.1** `GET /plaintext` (`c=256`) | **200,634** | 198,067 | **+1.3%** | 27.1 / 24.1 µs |
+| **HTTP/1.1** `GET /mw/users/42` (`c=256`) | **186,101** | 183,461 | **+1.4%** | 32.9 / 32.4 µs |
+| **HTTP/1.1** `POST /json` (`c=256`) | **192,278** | 190,597 | **+0.9%** | 31.1 / 30.4 µs |
+| **HTTP/1.1** `POST /json/order` (`c=256`, nested 4-item) | **158,699** | 156,847 | **+1.2%** | **39.8** / 41.2 µs |
+| **HTTP/2 (`h2c`)** `GET /plaintext` (`c=32, p=8`) | **696,539** | 244,261 | **+185.2% (2.85×)** | **10.9** / 29.2 µs |
+| **HTTP/2 (`h2c`)** `POST /json` (`c=32, p=8`) | **500,881** | 220,025 | **+127.6% (2.28×)** | **15.0** / 33.5 µs |
+| **HTTP/2 (`h2c`)** `POST /json/order` (`c=32, p=8`, nested 4-item) | **249,620** | 170,608 | **+46.3% (1.46×)** | **26.1** / 42.8 µs |
+
+- **RSS Footprint**: `8.2 MB` for Sagada H2C across ~31M requests vs `19.1 MB` for Axum (**2.3× smaller**).
+- Full machine specs, methodology, latency percentiles (`p50`/`p95`/`p99`), and all 18 workloads are documented in [**BENCHMARK.MD**](BENCHMARK.MD).
+
+### Local Loopback Self-Benchmark
+
+On Linux x86\_64 using [`examples/http_bench.goose`](examples/http_bench.goose) (4 `baguio` worker threads, 64 concurrent keep-alive client coroutines × 500 requests = 32,000 requests):
 
 | Workload | Requests | Wall Time | Throughput |
 |---|---|---|---|
 | `GET /plaintext` (static radix route, no middleware) | 32,000 | 88–124 ms | **258,000 – 363,000 req/s** |
-| `GET /users/:id` (path param + JSON + `RequestId` + `SetResponseHeader`) | 32,000 | 99–110 ms | **289,000 – 322,000 req/s** |
+| `GET /users/:id` (typed path param + typed JSON + `RequestId` + `SetResponseHeader`) | 32,000 | 88–110 ms | **289,000 – 360,000 req/s** |
 
 ---
 
